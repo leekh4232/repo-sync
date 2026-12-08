@@ -5,27 +5,36 @@ import os
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QBrush
 from PySide6.QtWidgets import (QCheckBox, QFileIconProvider, QHBoxLayout, QLabel, QSizePolicy, QToolButton,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from ..core.git import RepoStatus, repo_of, status_text
-from .common import BLUE, GRAY, GREEN, ORANGE, RED
+from ..core.git import RepoStatus, repo_of, skip_reason, status_text
+from .common import BADGES, BLUE, GRAY, GREEN, ORANGE, RED, BadgeDelegate
 
 _PATH = Qt.ItemDataRole.UserRole
 _HIDDEN = {".git", ".DS_Store"}
 
 
-def _status_color(st: RepoStatus):
-    if st.error or st.conflicted or st.in_progress:
-        return RED
-    if st.dirty:
-        return ORANGE
-    if st.ahead or st.behind:
-        return BLUE
-    if st.branch is None or st.upstream is None:
-        return GRAY
-    return GREEN
+def status_badges(st: RepoStatus) -> list[tuple[str, object]]:
+    """저장소 상태를 색 배지로 나눈다."""
+    if st.error:
+        return [("읽기 실패", RED)]
+    out = []
+    if st.conflicted:
+        out.append((f"충돌 {len(st.conflicted)}", RED))
+    elif st.in_progress:
+        out.append((skip_reason(st), RED))
+    elif st.change_count:
+        out.append((f"변경 {st.change_count}", ORANGE))
+    if st.ahead:
+        out.append((f"↑ {st.ahead}", BLUE))
+    if st.behind:
+        out.append((f"↓ {st.behind}", BLUE))
+    if st.branch is None:
+        out.append(("분리된 HEAD", GRAY))
+    elif st.upstream is None:
+        out.append(("추적 없음", GRAY))
+    return out or [("최신", GREEN)]
 
 
 class Explorer(QWidget):
@@ -44,9 +53,14 @@ class Explorer(QWidget):
         self._icons = QFileIconProvider()
         self._filling = False
 
-        self.back_btn = QToolButton(text="← 뒤로")
-        self.up_btn = QToolButton(text="↑ 위로")
-        self.home_btn = QToolButton(text="저장소 목록")
+        self.setObjectName("card")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.back_btn = QToolButton(text="←  뒤로")
+        self.up_btn = QToolButton(text="↑  위로")
+        self.home_btn = QToolButton(text="☰  저장소 목록")
+        for b in (self.back_btn, self.up_btn, self.home_btn):
+            b.setObjectName("nav")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
         self.back_btn.clicked.connect(self.go_back)
         self.up_btn.clicked.connect(self.go_up)
         self.home_btn.clicked.connect(lambda: self.navigate(None))
@@ -56,6 +70,7 @@ class Explorer(QWidget):
         nav.addStretch()
 
         self.path_label = QLabel()
+        self.path_label.setObjectName("muted")
         self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         # 긴 경로가 왼쪽 패널을 밀어 넓히지 않게 한다
         self.path_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -64,7 +79,9 @@ class Explorer(QWidget):
 
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(["이름", "상태"])
+        self.tree.setObjectName("flat")
         self.tree.setColumnWidth(0, 250)
+        self.tree.setItemDelegateForColumn(1, BadgeDelegate(self.tree))
         self.tree.setUniformRowHeights(True)
         self.tree.itemExpanded.connect(self._expand)
         self.tree.itemDoubleClicked.connect(self._double_clicked)
@@ -72,7 +89,7 @@ class Explorer(QWidget):
         self.tree.itemChanged.connect(self._item_changed)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setContentsMargins(12, 12, 12, 12)
         lay.addLayout(nav)
         lay.addWidget(self.path_label)
         lay.addWidget(self.check_all)
@@ -181,7 +198,7 @@ class Explorer(QWidget):
         st = self.statuses.get(item.data(0, _PATH))
         if st:
             item.setText(1, status_text(st))
-            item.setForeground(1, QBrush(_status_color(st)))
+            item.setData(1, BADGES, status_badges(st))
             item.setToolTip(1, st.error or (f"브랜치 {st.branch}" if st.branch else "분리된 HEAD"))
 
     def _refresh_status_cells(self) -> None:

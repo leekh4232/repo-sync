@@ -5,15 +5,15 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QFileDialog, QLabel, QMainWindow, QSplitter, QToolBar
+from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QMainWindow, QSizePolicy, QSplitter,
+                               QVBoxLayout, QWidget)
 
 from .. import __version__
 from ..core import git as G
 from ..core import github as GH
 from ..core import settings
 from ..core import sync as S
-from .common import run_async
+from .common import button, label, run_async
 from .dialogs import ConflictDialog, CreateDialog, SyncDialog
 from .explorer import Explorer
 from .repo_panel import RepoPanel
@@ -28,33 +28,39 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"repo-sync {__version__}")
         self.resize(1360, 840)
 
-        bar = QToolBar()
-        bar.setMovable(False)
-        bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self.addToolBar(bar)
-        for text, tip, slot in (
-            ("일괄 동기화", "모든(또는 체크한) 저장소를 pull → 커밋 → push", self.open_sync),
-            ("새 저장소", "홈 폴더에 새 저장소 만들기", self.open_create),
-            ("새로 고침", "홈 폴더를 다시 훑어 상태를 읽음", self.refresh),
-            ("원격 확인", "모든 저장소를 fetch 해 앞섬·뒤처짐을 새로 계산", lambda: self.refresh(fetch=True)),
-            ("홈 폴더 변경", "관리할 홈 폴더를 바꿈", self.choose_home),
+        self.home_label = label(name="chip")
+        self.home_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        head.addWidget(label("repo-sync", "brand"))
+        head.addSpacing(6)
+        head.addWidget(self.home_label, 1)
+        for text, tip, slot, kind in (
+            ("홈 폴더 변경", "관리할 홈 폴더를 바꿈", self.choose_home, ""),
+            ("원격 확인", "모든 저장소를 fetch 해 앞섬·뒤처짐을 새로 계산", lambda: self.refresh(fetch=True), ""),
+            ("새로 고침", "홈 폴더를 다시 훑어 상태를 읽음", self.refresh, ""),
+            ("＋  새 저장소", "홈 폴더에 새 저장소 만들기", self.open_create, ""),
+            ("⟳  일괄 동기화", "모든(또는 체크한) 저장소를 pull → 커밋 → push", self.open_sync, "primary"),
         ):
-            action = QAction(text, self)
-            action.setToolTip(tip)
-            action.triggered.connect(lambda _checked=False, s=slot: s())
-            bar.addAction(action)
-        self.home_label = QLabel()
-        self.home_label.setContentsMargins(12, 0, 0, 0)
-        bar.addWidget(self.home_label)
+            b = button(text, lambda _checked=False, s=slot: s(), kind)
+            b.setToolTip(tip)
+            head.addWidget(b)
 
         self.explorer = Explorer()
         self.panel = RepoPanel()
         split = QSplitter(Qt.Orientation.Horizontal)
+        split.setHandleWidth(12)
+        split.setChildrenCollapsible(False)
         split.addWidget(self.explorer)
         split.addWidget(self.panel)
-        split.setSizes([430, 930])
-        split.setContentsMargins(8, 8, 8, 8)
-        self.setCentralWidget(split)
+        split.setSizes([440, 920])
+        central = QWidget()
+        lay = QVBoxLayout(central)
+        lay.setContentsMargins(16, 14, 16, 4)
+        lay.setSpacing(12)
+        lay.addLayout(head)
+        lay.addWidget(split, 1)
+        self.setCentralWidget(central)
 
         self.explorer.repoChanged.connect(self.panel.set_repo)
         self.explorer.fileSelected.connect(lambda p: self.panel.show_file(p, switch=False))
@@ -68,7 +74,8 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ 홈 폴더와 훑기
 
     def _apply_home(self) -> None:
-        self.home_label.setText(f"홈 폴더: {self.home}")
+        self.home_label.setText(f"홈 폴더  {self.home}")
+        self.home_label.setToolTip(str(self.home))
         self.explorer.set_home(self.home)
         self.refresh()
 

@@ -16,11 +16,12 @@ from ..core import git as G
 from ..core import github as GH
 from ..core import sync as S
 from ..core.sync import Outcome
-from .common import BLUE, GRAY, GREEN, RED, TextView, run_async, warn
+from .common import (BADGES, BLUE, GRAY, GREEN, ORANGE, RED, BadgeDelegate, TextView, button, label,
+                     run_async, warn)
 
 _DATA = Qt.ItemDataRole.UserRole
 _OUTCOME_COLOR = {Outcome.SUCCESS: GREEN, Outcome.SKIPPED: GRAY, Outcome.FAILED: RED,
-                  Outcome.CONFLICT: RED}
+                  Outcome.CONFLICT: ORANGE}
 _CHOICE_LABEL = {"ours": "내 것", "theirs": "원격 것", "manual": "직접 편집"}
 
 
@@ -41,22 +42,22 @@ class ConflictDialog(QDialog):
         self.theirs = TextView()
         self.merged = TextView(read_only=False)
 
-        def pane(title, view, button_text, slot):
+        def pane(title, color, view, button_text, slot):
             box = QWidget()
             lay = QVBoxLayout(box)
             lay.setContentsMargins(0, 0, 0, 0)
-            lay.addWidget(QLabel(title))
+            head = QLabel(f'<span style="color:{color.name()}">●</span>&nbsp; <b>{title}</b>')
+            lay.addWidget(head)
             lay.addWidget(view)
-            button = QPushButton(button_text)
-            button.clicked.connect(slot)
-            lay.addWidget(button)
-            return box, button
+            choose = button(button_text, slot)
+            lay.addWidget(choose)
+            return box, choose
 
-        ours_box, self.ours_btn = pane("내 것 (이 컴퓨터)", self.ours, "내 것 사용",
+        ours_box, self.ours_btn = pane("내 것 (이 컴퓨터)", BLUE, self.ours, "내 것 사용",
                                        lambda: self._choose("ours"))
-        theirs_box, self.theirs_btn = pane("원격 것", self.theirs, "원격 것 사용",
+        theirs_box, self.theirs_btn = pane("원격 것", ORANGE, self.theirs, "원격 것 사용",
                                            lambda: self._choose("theirs"))
-        merged_box, self.manual_btn = pane("결과 (직접 고칠 수 있음)", self.merged,
+        merged_box, self.manual_btn = pane("결과 (직접 고칠 수 있음)", GREEN, self.merged,
                                            "직접 편집한 결과로 저장", self._save_manual)
         panes = QSplitter(Qt.Orientation.Horizontal)
         for box in (ours_box, theirs_box, merged_box):
@@ -65,25 +66,21 @@ class ConflictDialog(QDialog):
         left = QWidget()
         ll = QVBoxLayout(left)
         ll.setContentsMargins(0, 0, 0, 0)
-        ll.addWidget(QLabel("충돌 파일"))
+        ll.addWidget(label("충돌 파일", "section"))
         ll.addWidget(self.files)
         split = QSplitter(Qt.Orientation.Horizontal)
         split.addWidget(left)
         split.addWidget(panes)
         split.setSizes([260, 940])
 
-        self.summary = QLabel()
+        self.summary = label(name="muted")
         self.push_check = QCheckBox("마무리한 뒤 push 까지 하기")
         self.push_check.setChecked(push)
-        abort_btn = QPushButton("취소(되돌리기)")
+        abort_btn = button("취소(되돌리기)", self._abort, "danger")
         abort_btn.setToolTip("병합을 취소하고 pull 전 상태로 돌아갑니다")
-        abort_btn.clicked.connect(self._abort)
-        later_btn = QPushButton("나중에 하기")
+        later_btn = button("나중에 하기", self.reject)
         later_btn.setToolTip("충돌 상태를 그대로 두고 창만 닫습니다")
-        later_btn.clicked.connect(self.reject)
-        self.finish_btn = QPushButton("해결 완료")
-        self.finish_btn.setDefault(True)
-        self.finish_btn.clicked.connect(self._finish)
+        self.finish_btn = button("해결 완료", self._finish, "primary")
         bottom = QHBoxLayout()
         bottom.addWidget(self.summary, 1)
         bottom.addWidget(self.push_check)
@@ -93,7 +90,9 @@ class ConflictDialog(QDialog):
                         self.manual_btn]
 
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel("자동으로 풀지 않습니다. 파일마다 어느 쪽을 남길지 고른 뒤 「해결 완료」를 누르세요."))
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(12)
+        lay.addWidget(label("자동으로 풀지 않습니다. 파일마다 어느 쪽을 남길지 고른 뒤 「해결 완료」를 누르세요.", "muted"))
         lay.addWidget(split, 1)
         lay.addLayout(bottom)
         self._reload(select=0)
@@ -211,12 +210,9 @@ class SyncDialog(QDialog):
         self.checked_radio = QRadioButton(f"체크한 저장소 ({len(checked)}개)")
         self.checked_radio.setEnabled(bool(checked))
         (self.checked_radio if checked else self.all_radio).setChecked(True)
-        self.start_btn = QPushButton("동기화 시작")
-        self.start_btn.setDefault(True)
-        self.start_btn.clicked.connect(self._start)
-        self.stop_btn = QPushButton("중지")
+        self.start_btn = button("동기화 시작", self._start, "primary")
+        self.stop_btn = button("중지", self._request_stop)
         self.stop_btn.setEnabled(False)
-        self.stop_btn.clicked.connect(self._request_stop)
 
         form = QFormLayout()
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
@@ -231,25 +227,27 @@ class SyncDialog(QDialog):
 
         self.progress = QProgressBar()
         self.progress.setValue(0)
-        self.summary = QLabel("저장소마다 pull → 커밋 → push 순서로 진행합니다. 충돌은 자동으로 풀지 않고 멈춥니다.")
+        self.progress.setTextVisible(False)
+        self.summary = label("저장소마다 pull → 커밋 → push 순서로 진행합니다. 충돌은 자동으로 풀지 않고 멈춥니다.", "muted")
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(["저장소", "결과", "내용"])
         self.tree.setRootIsDecorated(False)
         self.tree.setColumnWidth(0, 240)
-        self.tree.setColumnWidth(1, 80)
+        self.tree.setColumnWidth(1, 100)
+        self.tree.setItemDelegateForColumn(1, BadgeDelegate(self.tree))
         self.tree.currentItemChanged.connect(lambda *_: self._sync_buttons())
         self.tree.itemDoubleClicked.connect(lambda *_: self._resolve())
-        self.resolve_btn = QPushButton("고른 저장소의 충돌 해결…")
+        self.resolve_btn = button("고른 저장소의 충돌 해결…", self._resolve, "primary")
         self.resolve_btn.setEnabled(False)
-        self.resolve_btn.clicked.connect(self._resolve)
-        close_btn = QPushButton("닫기")
-        close_btn.clicked.connect(self.close)
+        close_btn = button("닫기", self.close)
         bottom = QHBoxLayout()
         bottom.addWidget(self.resolve_btn)
         bottom.addStretch()
         bottom.addWidget(close_btn)
 
         lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(12)
         lay.addLayout(form)
         lay.addWidget(self.progress)
         lay.addWidget(self.summary)
@@ -304,7 +302,7 @@ class SyncDialog(QDialog):
         elif kind == "start":
             item = QTreeWidgetItem([str(value.relative_to(self.home)), "진행 중…", ""])
             item.setData(0, _DATA, value)
-            item.setForeground(1, QBrush(BLUE))
+            item.setData(1, BADGES, [("진행 중…", BLUE)])
             self._rows[value] = item
             self.tree.addTopLevelItem(item)
             self.tree.scrollToItem(item)
@@ -318,7 +316,7 @@ class SyncDialog(QDialog):
         item.setText(1, result.outcome.value)
         item.setText(2, result.detail)
         item.setToolTip(2, result.detail)
-        item.setForeground(1, QBrush(_OUTCOME_COLOR[result.outcome]))
+        item.setData(1, BADGES, [(result.outcome.value, _OUTCOME_COLOR[result.outcome])])
         self._summarize()
 
     def _summarize(self, prefix: str = "") -> None:
@@ -404,25 +402,24 @@ class CreateDialog(QDialog):
         gh_form.addRow("GitHub 이름", self.gh_name)
         gh_form.addRow("공개 범위", visibility)
         gh_form.addRow("", QLabel("만든 뒤 origin 으로 연결하고 첫 push 까지 합니다."))
-        self.notice = QLabel()
+        self.notice = label(name="notice")
         self.notice.setWordWrap(True)
         ok, why = gh_state or (False, "gh CLI 상태를 확인하는 중입니다. 잠시 뒤 다시 열어 주세요.")
         self.github.setEnabled(ok)
         self.notice.setText(why)
         self.notice.setVisible(not ok)
 
-        self.status = QLabel(f"만들 위치: {home}")
-        self.create_btn = QPushButton("만들기")
-        self.create_btn.setDefault(True)
-        self.create_btn.clicked.connect(self._create)
-        cancel_btn = QPushButton("닫기")
-        cancel_btn.clicked.connect(self.reject)
+        self.status = label(f"만들 위치: {home}", "muted")
+        self.create_btn = button("만들기", self._create, "primary")
+        cancel_btn = button("닫기", self.reject)
         bottom = QHBoxLayout()
         bottom.addWidget(self.status, 1)
         bottom.addWidget(cancel_btn)
         bottom.addWidget(self.create_btn)
 
         lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(12)
         lay.addLayout(form)
         lay.addWidget(self.github)
         lay.addWidget(self.notice)

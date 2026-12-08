@@ -14,7 +14,7 @@ from ..core import git as G
 from ..core import github as GH
 from ..core import sync as S
 from ..core.sync import Outcome
-from .common import TextView, run_async, warn
+from .common import TextView, button, label, run_async, warn
 
 _DATA = Qt.ItemDataRole.UserRole
 _CODE_LABEL = {"M": "수정", "A": "추가", "D": "삭제", "R": "이름 변경", "C": "복사",
@@ -46,13 +46,11 @@ class ChangesTab(QWidget):
             box = QWidget()
             lay = QVBoxLayout(box)
             lay.setContentsMargins(0, 0, 0, 0)
-            lay.addWidget(QLabel(title))
+            lay.addWidget(label(title, "section"))
             lay.addWidget(view)
             row = QHBoxLayout()
             for text, slot in buttons:
-                b = QPushButton(text)
-                b.clicked.connect(slot)
-                row.addWidget(b)
+                row.addWidget(button(text, slot))
             row.addStretch()
             lay.addLayout(row)
             return box
@@ -72,8 +70,7 @@ class ChangesTab(QWidget):
 
         self.message = QLineEdit(placeholderText="커밋 메시지")
         self.message.returnPressed.connect(self._commit)
-        commit_btn = QPushButton("커밋")
-        commit_btn.clicked.connect(self._commit)
+        commit_btn = button("커밋", self._commit, "primary")
         row = QHBoxLayout()
         row.addWidget(self.message)
         row.addWidget(commit_btn)
@@ -152,11 +149,10 @@ class HistoryTab(QWidget):
         self.commits.setHeaderLabels(["그래프", "메시지", "작성자", "날짜", "해시"])
         self.commits.setRootIsDecorated(False)
         self.commits.setUniformRowHeights(True)
-        for col, width in enumerate([60, 300, 90, 125]):
+        for col, width in enumerate([60, 300, 90, 150]):
             self.commits.setColumnWidth(col, width)
         self.commits.currentItemChanged.connect(self._commit_selected)
-        self.more = QPushButton("이전 커밋 더 불러오기")
-        self.more.clicked.connect(self._load_more)
+        self.more = button("이전 커밋 더 불러오기", self._load_more)
         self.files = QListWidget()
         self.files.currentItemChanged.connect(self._file_selected)
         self.diff = TextView(diff=True)
@@ -232,10 +228,8 @@ class BranchTab(QWidget):
         self.tree.setColumnWidth(0, 240)
         self.tree.setColumnWidth(1, 160)
         self.tree.itemDoubleClicked.connect(lambda *_: self._switch())
-        switch_btn = QPushButton("이 브랜치로 전환")
-        switch_btn.clicked.connect(self._switch)
-        new_btn = QPushButton("새 브랜치 만들기…")
-        new_btn.clicked.connect(self._create)
+        switch_btn = button("이 브랜치로 전환", self._switch, "primary")
+        new_btn = button("새 브랜치 만들기…", self._create)
         row = QHBoxLayout()
         row.addWidget(switch_btn)
         row.addWidget(new_btn)
@@ -294,7 +288,7 @@ class PagesTab(QWidget):
         self.repo: Path | None = None
         self.slug: str | None = None
         self.gh_state: tuple[bool, str] | None = None  # None 이면 아직 확인 중
-        self.notice = QLabel()
+        self.notice = label(name="notice")
         self.notice.setWordWrap(True)
         self.repo_label = QLabel()
         self.state_label = QLabel()
@@ -303,15 +297,13 @@ class PagesTab(QWidget):
         self.url_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         self.enabled = QCheckBox("GitHub Pages 사용")
         self.source = QComboBox()
-        for label, value in self.SOURCES:
-            self.source.addItem(label, value)
+        for text, value in self.SOURCES:
+            self.source.addItem(text, value)
         self.branch = QComboBox()
         self.folder = QComboBox()
         self.folder.addItems(["/", "/docs"])
-        self.apply_btn = QPushButton("적용")
-        self.apply_btn.clicked.connect(self._apply)
-        self.reload_btn = QPushButton("다시 읽기")
-        self.reload_btn.clicked.connect(self._fetch)
+        self.apply_btn = button("적용", self._apply, "primary")
+        self.reload_btn = button("다시 읽기", self._fetch)
         self.enabled.toggled.connect(self._sync_enabled)
         self.source.currentIndexChanged.connect(self._sync_enabled)
 
@@ -418,7 +410,7 @@ class FileTab(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.path_label = QLabel("왼쪽에서 파일을 고르면 내용이 보입니다.")
+        self.path_label = label("왼쪽에서 파일을 고르면 내용이 보입니다.", "muted")
         self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.view = TextView()
         lay = QVBoxLayout(self)
@@ -451,17 +443,16 @@ class RepoPanel(QWidget):
         self.repo: Path | None = None
         self.status: G.RepoStatus | None = None
 
-        self.title = QLabel()
-        font = self.title.font()
-        font.setPointSize(font.pointSize() + 4)
-        font.setBold(True)
-        self.title.setFont(font)
-        self.sub = QLabel()
-        self.busy = QLabel()
-        self.pull_btn = QPushButton("Pull")
-        self.push_btn = QPushButton("Push")
-        self.conflict_btn = QPushButton("충돌 해결…")
-        self.reload_btn = QPushButton("새로 고침")
+        self.setObjectName("card")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.title = label(name="title")
+        self.branch_chip = label(name="chip")
+        self.sub = label(name="muted")
+        self.busy = label(name="muted")
+        self.pull_btn = button("↓  Pull")
+        self.push_btn = button("↑  Push")
+        self.conflict_btn = button("충돌 해결…", kind="danger")
+        self.reload_btn = button("새로 고침")
         self.pull_btn.clicked.connect(lambda: self._network("pull 하는 중…", S.pull_repo))
         self.push_btn.clicked.connect(lambda: self._network("push 하는 중…", S.push_repo))
         self.conflict_btn.clicked.connect(
@@ -470,8 +461,13 @@ class RepoPanel(QWidget):
 
         head = QHBoxLayout()
         names = QVBoxLayout()
+        names.setSpacing(6)
         names.addWidget(self.title)
-        names.addWidget(self.sub)
+        meta = QHBoxLayout()
+        meta.addWidget(self.branch_chip)
+        meta.addWidget(self.sub)
+        meta.addStretch()
+        names.addLayout(meta)
         head.addLayout(names, 1)
         for w in (self.busy, self.conflict_btn, self.pull_btn, self.push_btn, self.reload_btn):
             head.addWidget(w)
@@ -482,20 +478,21 @@ class RepoPanel(QWidget):
         self.pages = PagesTab()
         self.file = FileTab()
         self.tabs = QTabWidget()
-        for tab, label in ((self.changes, "변경 사항"), (self.history, "히스토리"),
+        for tab, text in ((self.changes, "변경 사항"), (self.history, "히스토리"),
                            (self.branches, "브랜치"), (self.pages, "GitHub Pages"),
                            (self.file, "파일")):
-            self.tabs.addTab(tab, label)
+            self.tabs.addTab(tab, text)
         self.tabs.currentChanged.connect(lambda _i: self._load_tab())
         self.changes.changed.connect(self.reload)
         self.branches.changed.connect(self.reload)
 
         body = QWidget()
         bl = QVBoxLayout(body)
-        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setContentsMargins(16, 14, 16, 12)
+        bl.setSpacing(10)
         bl.addLayout(head)
         bl.addWidget(self.tabs)
-        empty = QLabel("왼쪽에서 저장소를 고르면 여기에서 관리할 수 있습니다.")
+        empty = label("왼쪽에서 저장소를 고르면 여기에서 관리할 수 있습니다.", "muted")
         empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.stack = QStackedWidget()
         self.stack.addWidget(empty)
@@ -526,8 +523,9 @@ class RepoPanel(QWidget):
         st = self.status = G.get_status(self.repo)
         self.title.setText(self.repo.name)
         branch = st.branch or "분리된 HEAD"
-        tracking = f" → {st.upstream}" if st.upstream else ""
-        self.sub.setText(f"{branch}{tracking}   ·   {G.status_text(st)}")
+        tracking = f"  →  {st.upstream}" if st.upstream else ""
+        self.branch_chip.setText(f"{branch}{tracking}")
+        self.sub.setText(G.status_text(st))
         self.conflict_btn.setVisible(st.in_progress == "merge")
         self._load_tab()
         self.statusChanged.emit(st)

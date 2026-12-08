@@ -1,15 +1,73 @@
 """화면 공통 도구: 백그라운드 실행, diff 보기."""
 from __future__ import annotations
 
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal, Slot
-from PySide6.QtGui import QColor, QFontDatabase, QSyntaxHighlighter, QTextCharFormat
-from PySide6.QtWidgets import QMessageBox, QPlainTextEdit
+from PySide6.QtCore import QObject, QRectF, QRunnable, Qt, QThreadPool, Signal, Slot
+from PySide6.QtGui import (QColor, QFont, QFontDatabase, QFontMetrics, QPainter, QSyntaxHighlighter,
+                           QTextCharFormat)
+from PySide6.QtWidgets import (QLabel, QMessageBox, QPlainTextEdit, QPushButton, QStyle,
+                               QStyledItemDelegate, QStyleOptionViewItem)
 
-GREEN = QColor("#2e9e44")
-RED = QColor("#d9453b")
-BLUE = QColor("#3b82c4")
-ORANGE = QColor("#d98a1f")
-GRAY = QColor("#8a8a8a")
+# 밝은·어두운 바탕 어디에서나 읽히는 중간 밝기의 색
+GREEN = QColor("#34b36a")
+RED = QColor("#ef5b55")
+BLUE = QColor("#5b8def")
+ORANGE = QColor("#e39a2d")
+GRAY = QColor("#8b93a1")
+
+BADGES = Qt.ItemDataRole.UserRole + 1  # [(글자, 색)] — BadgeDelegate 가 알약 모양으로 그린다
+
+
+class BadgeDelegate(QStyledItemDelegate):
+    """칸의 글자 대신 색 배지를 그린다."""
+
+    def paint(self, painter, option, index):
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.text = ""
+        style = opt.widget.style() if opt.widget else None
+        if style:
+            style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+        font = QFont(opt.font)
+        font.setPointSizeF(max(font.pointSizeF() - 1, 8))
+        font.setWeight(QFont.Weight.DemiBold)
+        metrics = QFontMetrics(font)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setFont(font)
+        painter.setClipRect(opt.rect)
+        x = opt.rect.x() + 6
+        height = metrics.height() + 5
+        for text, color in index.data(BADGES) or []:
+            width = metrics.horizontalAdvance(text) + 18
+            rect = QRectF(x, opt.rect.center().y() - height / 2 + 0.5, width, height)
+            fill = QColor(color)
+            fill.setAlpha(46)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(rect, height / 2, height / 2)
+            painter.setPen(color)
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+            x += width + 6
+        painter.restore()
+
+
+def label(text: str = "", name: str = "") -> QLabel:
+    """꾸밈 이름(section, muted, chip, title …)을 붙인 글자."""
+    w = QLabel(text)
+    if name:
+        w.setObjectName(name)
+    return w
+
+
+def button(text: str, slot=None, kind: str = "") -> QPushButton:
+    """kind: primary(주 동작) / danger(되돌리기 같은 위험 동작)"""
+    b = QPushButton(text)
+    b.setAutoDefault(False)
+    if kind:
+        b.setProperty(kind, True)
+    if slot:
+        b.clicked.connect(slot)
+    return b
 
 _live: set = set()  # 실행 중인 작업이 수거되지 않게 잡아 둔다
 
@@ -103,6 +161,10 @@ class _DiffHighlighter(QSyntaxHighlighter):
         if color:
             fmt = QTextCharFormat()
             fmt.setForeground(color)
+            if color in (GREEN, RED):  # 더한 줄·뺀 줄은 바탕도 옅게 칠한다
+                tint = QColor(color)
+                tint.setAlpha(34)
+                fmt.setBackground(tint)
             self.setFormat(0, len(text), fmt)
 
 

@@ -4,6 +4,10 @@
 
 ![주 화면](docs/screenshots/01-main-changes.png)
 
+시스템의 어두운 모드와 밝은 모드를 그대로 따릅니다.
+
+![밝은 모드](docs/screenshots/12-light-mode.png)
+
 ## 준비물
 
 - `git`: 프로그램이 시스템의 `git` 명령을 그대로 부릅니다.

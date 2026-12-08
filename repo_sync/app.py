@@ -26,6 +26,9 @@ def _first_home() -> Path | None:
 def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("repo-sync")
+    from .ui import theme
+
+    theme.apply(app)
     home = settings.get_home()
     if home is None or not home.is_dir():
         home = _first_home()
