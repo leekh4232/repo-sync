@@ -310,6 +310,7 @@ class HistoryTab(QWidget):
         actions = QHBoxLayout()
         actions.addWidget(self.more)
         actions.addStretch()
+        actions.addWidget(button("고른 커밋에 태그 붙이기…", self._ask_tag))
         actions.addWidget(self.revert_btn)
         tl.addWidget(self.commits)
         tl.addLayout(actions)
@@ -344,6 +345,32 @@ class HistoryTab(QWidget):
 
     def _load_more(self) -> None:
         self._append(G.log(self.repo, self.PAGE, skip=self.commits.topLevelItemCount()))
+
+    def _ask_tag(self) -> None:
+        item = self.commits.currentItem()
+        if item is None:
+            return
+        name, ok = QInputDialog.getText(self, "태그 붙이기", f"{item.text(4)} 「{item.text(1)}」 에 붙일 태그 이름 (예: v1.0)")
+        if not ok or not name.strip():
+            return
+        push = QMessageBox.question(self, "태그 붙이기", f"태그 {name.strip()} 를 원격(origin)에도 올릴까요?"
+                                    ) == QMessageBox.StandardButton.Yes
+        self.add_tag(name, push)
+
+    def add_tag(self, name: str, push: bool = False) -> None:
+        """고른 커밋에 태그를 붙이고, push 가 참이면 원격에도 올린다."""
+        item = self.commits.currentItem()
+        if item is None:
+            return
+        try:
+            G.create_tag(self.repo, name, item.data(0, _DATA))
+        except G.GitError as e:
+            warn(self, "태그 붙이기", str(e))
+            return
+        self.changed.emit()
+        if push:
+            repo = self.repo
+            run_async(lambda: G.push_tag(repo, name.strip()), None, lambda msg: warn(self, "태그 올리기", msg))
 
     def _ask_revert(self) -> None:
         item = self.commits.currentItem()
@@ -406,6 +433,7 @@ class HistoryTab(QWidget):
 
 class BranchTab(QWidget):
     changed = Signal()
+    conflicted = Signal()  # 병합이 충돌로 멈춤
 
     def __init__(self):
         super().__init__()
@@ -417,10 +445,15 @@ class BranchTab(QWidget):
         self.tree.itemDoubleClicked.connect(lambda *_: self._switch())
         switch_btn = button("이 브랜치로 전환", self._switch, "primary")
         new_btn = button("새 브랜치 만들기…", self._create)
+        merge_btn = button("지금 브랜치로 병합…", self._ask_merge)
+        merge_btn.setToolTip("고른 브랜치의 커밋을 지금 쓰고 있는 브랜치로 가져옵니다")
+        delete_btn = button("브랜치 삭제…", self._ask_delete, "danger")
         row = QHBoxLayout()
         row.addWidget(switch_btn)
         row.addWidget(new_btn)
+        row.addWidget(merge_btn)
         row.addStretch()
+        row.addWidget(delete_btn)
         lay = QVBoxLayout(self)
         lay.addWidget(self.tree)
         lay.addLayout(row)
@@ -454,6 +487,60 @@ class BranchTab(QWidget):
             G.switch_branch(self.repo, branch)
         except G.GitError as e:
             warn(self, "브랜치 전환 실패", str(e))
+        self.changed.emit()
+
+    def _branch(self) -> G.Branch | None:
+        item = self.tree.currentItem()
+        return item.data(0, _DATA) if item else None
+
+    def _ask_merge(self) -> None:
+        branch = self._branch()
+        if branch is None or branch.current:
+            warn(self, "브랜치 병합", "지금 브랜치로 가져올 다른 브랜치를 고르세요.")
+            return
+        if QMessageBox.question(self, "브랜치 병합", f"{branch.name} 의 커밋을 지금 브랜치로 병합합니다."
+                                ) == QMessageBox.StandardButton.Yes:
+            self.merge()
+
+    def merge(self) -> None:
+        branch = self._branch()
+        if branch is None or branch.current:
+            return
+        result = S.merge_branch(self.repo, branch.name)
+        self.changed.emit()
+        if result.outcome is Outcome.CONFLICT:
+            self.conflicted.emit()
+        elif result.outcome is not Outcome.SUCCESS:
+            warn(self, f"브랜치 병합: {result.outcome.value}", result.detail)
+
+    def _ask_delete(self) -> None:
+        branch = self._branch()
+        if branch is None:
+            return
+        where = "원격 저장소에서" if branch.remote else "이 컴퓨터에서"
+        extra = "\n다른 컴퓨터와 GitHub 에서도 사라집니다." if branch.remote else ""
+        if QMessageBox.question(self, "브랜치 삭제", f"{branch.name} 브랜치를 {where} 지웁니다.{extra}"
+                                ) == QMessageBox.StandardButton.Yes:
+            self.delete()
+
+    def delete(self, force: bool = False) -> None:
+        branch = self._branch()
+        if branch is None:
+            return
+        if branch.remote:  # 원격에 접속하므로 화면을 멈추지 않게 따로 돌린다
+            repo = self.repo
+            run_async(lambda: G.delete_branch(repo, branch), lambda _r: self.changed.emit(),
+                      lambda msg: (warn(self, "브랜치 삭제 실패", msg), self.changed.emit()))
+            return
+        try:
+            G.delete_branch(self.repo, branch, force)
+        except G.NotMergedError as e:
+            if QMessageBox.question(self, "브랜치 삭제", f"{e}\n지우면 그 커밋들을 잃습니다. 그래도 지울까요?"
+                                    ) == QMessageBox.StandardButton.Yes:
+                self.delete(force=True)
+            return
+        except G.GitError as e:
+            warn(self, "브랜치 삭제 실패", str(e))
         self.changed.emit()
 
     def _create(self) -> None:
@@ -844,6 +931,7 @@ class RepoPanel(QWidget):
         self.changes.changed.connect(self.reload)
         self.changes.pushRequested.connect(lambda: self._network("push 하는 중…", S.push_repo))
         self.branches.changed.connect(self.reload)
+        self.branches.conflicted.connect(lambda: self.conflictRequested.emit(self.repo, None, False))
         self.history.changed.connect(self.reload)
         self.file.changed.connect(self.reload)
 

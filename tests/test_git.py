@@ -288,3 +288,69 @@ def test_diff_between_versions_and_with_working_file(world):
     with pytest.raises(G.GitError, match="없습니다"):
         G.diff_with_working(world.mine, v[-1], "gone.txt")
 
+
+def test_delete_local_and_remote_branch(world):
+    g(world.mine, "switch", "-q", "-c", "feature")
+    commit(world.mine, "f.txt", "f\n", "feature work")
+    g(world.mine, "push", "-q", "-u", "origin", "feature")
+    by_name = lambda: {b.name: b for b in G.branches(world.mine)}
+    with pytest.raises(G.GitError, match="지금 쓰고 있는"):
+        G.delete_branch(world.mine, by_name()["feature"])
+    g(world.mine, "switch", "-q", "main")
+    G.delete_branch(world.mine, by_name()["origin/feature"])
+    assert "feature" not in g(world.remote, "branch", "--list")
+    with pytest.raises(G.NotMergedError):
+        G.delete_branch(world.mine, by_name()["feature"])
+    G.delete_branch(world.mine, by_name()["feature"], force=True)
+    assert set(by_name()) == {"main", "origin/main"}
+
+
+def test_merge_branch_success_and_conflict(world):
+    from repo_sync.core import sync as S
+    g(world.mine, "switch", "-q", "-c", "feature")
+    commit(world.mine, "f.txt", "f\n", "feature work")
+    commit(world.mine, "a.txt", "feature side\n", "feature edits a")
+    g(world.mine, "switch", "-q", "main")
+    assert S.merge_branch(world.mine, "main").detail == "이미 병합되어 있음"
+    commit(world.mine, "a.txt", "main side\n", "main edits a")
+    r = S.merge_branch(world.mine, "feature")
+    assert r.outcome is S.Outcome.CONFLICT and r.conflicts == ["a.txt"]
+    assert S.merge_branch(world.mine, "feature").outcome is S.Outcome.SKIPPED  # 병합 진행 중
+    S.abort_sync(world.mine)  # pull 충돌과 같은 방식으로 되돌릴 수 있다
+    assert not G.get_status(world.mine).dirty and (world.mine / "a.txt").read_text() == "main side\n"
+    g(world.mine, "reset", "-q", "--hard", "HEAD~1")
+    r = S.merge_branch(world.mine, "feature")
+    assert r.outcome is S.Outcome.SUCCESS and (world.mine / "f.txt").exists()
+
+
+def test_create_and_push_tag(world):
+    sha = g(world.mine, "rev-parse", "HEAD")
+    G.create_tag(world.mine, " v1.0 ", sha)
+    G.create_tag(world.mine, "v1.1", sha, "설명 있는 태그")
+    assert g(world.mine, "tag", "--list").split() == ["v1.0", "v1.1"]
+    assert g(world.mine, "cat-file", "-t", "v1.1") == "tag"
+    with pytest.raises(G.GitError, match="이미 있는"):
+        G.create_tag(world.mine, "v1.0", sha)
+    with pytest.raises(G.GitError, match="이름"):
+        G.create_tag(world.mine, " ", sha)
+    G.push_tag(world.mine, "v1.0")
+    assert g(world.remote, "tag", "--list") == "v1.0"
+
+
+def test_open_outside_commands(tmp_path):
+    from repo_sync.core import opener
+    f = tmp_path / "a.txt"
+    f.write_text("x")
+    assert opener.reveal_command(f, "darwin") == ["open", "-R", str(f)]
+    assert opener.reveal_command(f, "win32") == ["explorer", f"/select,{f}"]
+    assert opener.reveal_command(f, "linux") == ["xdg-open", str(tmp_path)]
+    assert opener.terminal_command(tmp_path, "darwin") == ["open", "-a", "Terminal", str(tmp_path)]
+    assert opener.terminal_command(tmp_path, "win32")[-1] in (str(tmp_path), "cmd")
+
+
+def test_github_url_from_origin(world):
+    from repo_sync.core import opener
+    assert opener.github_url(world.mine) is None  # 원격이 GitHub 가 아니다
+    g(world.mine, "remote", "set-url", "origin", "git@github.com:me/my-repo.git")
+    assert opener.github_url(world.mine) == "https://github.com/me/my-repo"
+

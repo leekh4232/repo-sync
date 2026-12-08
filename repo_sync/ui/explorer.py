@@ -4,11 +4,13 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QCheckBox, QFileIconProvider, QHBoxLayout, QLabel, QMenu, QSizePolicy,
-                               QToolButton,
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileIconProvider, QHBoxLayout, QLabel, QLineEdit, QMenu,
+                               QSizePolicy, QToolButton,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
+from ..core import opener
 from ..core.git import RepoStatus, repo_of, skip_reason, status_text
 from ..core.sync import ACTIONS
 from .common import BADGES, BLUE, GRAY, GREEN, ORANGE, RED, BadgeDelegate
@@ -40,6 +42,17 @@ def status_badges(st: RepoStatus) -> list[tuple[str, object]]:
     if st.ssh_key:  # 칸이 좁아도 잘리지 않게 짧게, 맨 앞에. 어떤 키인지는 말풍선에 적는다
         out.insert(0, ("키", GRAY))
     return out
+
+
+# 저장소 목록을 상태로 걸러 보는 기준
+_FILTERS = [
+    ("모든 저장소", lambda st: True),
+    ("손볼 저장소", lambda st: bool(st.error or st.dirty or st.ahead or st.behind or st.in_progress)),
+    ("변경 있음", lambda st: st.dirty),
+    ("올릴 커밋 있음", lambda st: st.ahead > 0),
+    ("뒤처짐", lambda st: st.behind > 0),
+    ("충돌·진행 중", lambda st: bool(st.conflicted or st.in_progress)),
+]
 
 
 class Explorer(QWidget):
@@ -83,6 +96,17 @@ class Explorer(QWidget):
         self.path_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.check_all = QCheckBox("전체 선택 (일괄 동기화 대상)")
         self.check_all.clicked.connect(self._toggle_all)
+        self.search = QLineEdit(placeholderText="저장소 이름으로 찾기")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(lambda _text: self._apply_filter())
+        self.filter = QComboBox()
+        self.filter.addItems([name for name, _match in _FILTERS])
+        self.filter.currentIndexChanged.connect(lambda _i: self._apply_filter())
+        self.find_row = QWidget()
+        find = QHBoxLayout(self.find_row)
+        find.setContentsMargins(0, 0, 0, 0)
+        find.addWidget(self.search, 1)
+        find.addWidget(self.filter)
 
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(["이름", "상태"])
@@ -101,6 +125,7 @@ class Explorer(QWidget):
         lay.setContentsMargins(12, 12, 12, 12)
         lay.addLayout(nav)
         lay.addWidget(self.path_label)
+        lay.addWidget(self.find_row)
         lay.addWidget(self.check_all)
         lay.addWidget(self.tree)
 
@@ -130,7 +155,21 @@ class Explorer(QWidget):
             self._refresh_status_cells()
 
     def checked_repos(self) -> list[Path]:
-        return [p for p in self.statuses if p in self.checked]
+        """체크한 저장소. 찾기·걸러 보기로 가려진 저장소는 체크되어 있어도 넣지 않는다."""
+        return [p for p in self.statuses if p in self.checked and self._visible(p)]
+
+    def _visible(self, repo: Path) -> bool:
+        word = self.search.text().strip().lower()
+        name = str(repo.relative_to(self.home)).lower() if self.home else repo.name.lower()
+        return word in name and _FILTERS[self.filter.currentIndex()][1](self.statuses[repo])
+
+    def _apply_filter(self) -> None:
+        if self.root is not None:
+            return
+        for i in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(i)
+            item.setHidden(not self._visible(item.data(0, _PATH)))
+        self._sync_check_all()
 
     def current_repo(self) -> Path | None:
         return self._repo
@@ -174,6 +213,8 @@ class Explorer(QWidget):
                 self.tree.addTopLevelItem(item)
         self._filling = False
         self.check_all.setVisible(at_home)
+        self.find_row.setVisible(at_home)
+        self._apply_filter()
         self._sync_check_all()
         self.back_btn.setEnabled(bool(self._history))
         self.up_btn.setEnabled(not at_home)
@@ -220,6 +261,7 @@ class Explorer(QWidget):
                 self._paint_status(item)
             stack.extend(item.child(i) for i in range(item.childCount()))
         self._filling = False
+        self._apply_filter()  # 상태가 바뀌면 걸러 보기 결과도 달라진다
 
     # ------------------------------------------------------------ 이벤트
 
@@ -248,12 +290,25 @@ class Explorer(QWidget):
             self.fileSelected.emit(path)
 
     def _context_menu(self, pos) -> None:
-        """저장소를 오른쪽 클릭하면 그 저장소 하나에 할 작업을 고르게 한다."""
+        """저장소를 오른쪽 클릭하면 그 저장소 하나에 할 작업을, 파일·폴더는 밖에서 여는 메뉴를 보여 준다."""
         item = self.tree.itemAt(pos)
-        repo = item.data(0, _PATH) if item else None
-        if repo not in self.statuses:
+        path = item.data(0, _PATH) if item else None
+        if path is None:
             return
         menu = QMenu(self)
+        if path in self.statuses:
+            self._add_repo_actions(menu, path)
+            menu.addSeparator()
+        menu.addAction(opener.REVEAL_LABEL).triggered.connect(lambda _checked=False: opener.reveal(path))
+        menu.addAction("터미널에서 열기").triggered.connect(lambda _checked=False: opener.open_terminal(path))
+        if path in self.statuses:
+            url = opener.github_url(path)
+            web = menu.addAction("GitHub 페이지 열기")
+            web.setEnabled(bool(url))
+            web.triggered.connect(lambda _checked=False: QDesktopServices.openUrl(QUrl(url)))
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def _add_repo_actions(self, menu: QMenu, repo: Path) -> None:
         for key, (text, _needs_message) in ACTIONS.items():
             menu.addAction(text).triggered.connect(
                 lambda _checked=False, k=key: self.actionRequested.emit(repo, k))
@@ -263,7 +318,6 @@ class Explorer(QWidget):
         unset = menu.addAction("이 저장소의 키 지정 해제")
         unset.setEnabled(bool(self.statuses[repo].ssh_key))
         unset.triggered.connect(lambda _checked=False: self.sshKeyRequested.emit(repo, False))
-        menu.exec(self.tree.viewport().mapToGlobal(pos))
 
     def _set_repo(self, repo: Path | None) -> None:
         if repo != self._repo:
@@ -281,12 +335,16 @@ class Explorer(QWidget):
         self._sync_check_all()
 
     def _toggle_all(self, on: bool) -> None:
-        self.checked = set(self.statuses) if on else set()
+        """보이는 저장소만 한꺼번에 체크하거나 푼다."""
         self._filling = True
         for i in range(self.tree.topLevelItemCount()):
-            self.tree.topLevelItem(i).setCheckState(
-                0, Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
+            item = self.tree.topLevelItem(i)
+            if item.isHidden():
+                continue
+            (self.checked.add if on else self.checked.discard)(item.data(0, _PATH))
+            item.setCheckState(0, Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
         self._filling = False
 
     def _sync_check_all(self) -> None:
-        self.check_all.setChecked(bool(self.statuses) and len(self.checked) == len(self.statuses))
+        shown = [p for p in self.statuses if self._visible(p)]
+        self.check_all.setChecked(bool(shown) and all(p in self.checked for p in shown))

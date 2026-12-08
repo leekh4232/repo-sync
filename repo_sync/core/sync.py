@@ -153,6 +153,29 @@ def _merge_upstream(repo: Path | str) -> tuple[str, str]:
     return "refused", r.message  # 커밋 안 된 변경과 겹쳐 git 이 병합을 시작하지 않음
 
 
+def merge_branch(repo: Path | str, name: str) -> SyncResult:
+    """다른 브랜치를 지금 브랜치로 병합한다. 충돌하면 pull 충돌과 같은 방식으로 멈춰 둔다."""
+    repo = Path(repo)
+    try:
+        st = get_status(repo)
+        if st.error:
+            return SyncResult(repo, Outcome.FAILED, st.error)
+        if st.in_progress or st.conflicted:
+            return SyncResult(repo, Outcome.SKIPPED, skip_reason(st))
+        state = {"pre_head": head_sha(repo), "auto_commit": False, "files": [], "choices": {}}
+        r = git_run(repo, "merge", "--no-edit", name)
+        if r.ok:
+            done = "이미 병합되어 있음" if head_sha(repo) == state["pre_head"] else f"{name} 병합 완료"
+            return SyncResult(repo, Outcome.SUCCESS, done)
+        if in_progress(repo) == "merge":
+            state["files"] = unmerged_files(repo)
+            _save_state(repo, state)
+            return SyncResult(repo, Outcome.CONFLICT, f"충돌 파일 {len(state['files'])}개", [], state["files"])
+        return SyncResult(repo, Outcome.FAILED, f"병합 실패: {r.message}")
+    except GitError as e:
+        return SyncResult(repo, Outcome.FAILED, str(e))
+
+
 def _pull(repo: Path, message: str | None, steps: list[str]) -> SyncResult | None:
     """fetch 가 끝난 저장소에 원격 변경을 병합한다. 문제없이 끝나면 None.
 

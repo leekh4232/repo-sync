@@ -614,3 +614,46 @@ def create_branch(repo: Path | str, name: str, switch: bool = True) -> None:
         git(repo, "switch", "-c", name)
     else:
         git(repo, "branch", name)
+
+
+def delete_branch(repo: Path | str, branch: Branch, force: bool = False) -> None:
+    """브랜치를 지운다. 원격 브랜치는 원격 저장소에서 지운다.
+
+    병합되지 않은 커밋이 있는 로컬 브랜치는 force 없이는 지우지 않는다(NotMergedError).
+    """
+    if branch.remote:
+        remote, name = branch.name.split("/", 1)
+        r = git_run(repo, "push", "-q", remote, "--delete", name, timeout=NET_TIMEOUT)
+        if not r.ok:
+            raise GitError(r.message)
+        return
+    if branch.current:
+        raise GitError("지금 쓰고 있는 브랜치는 지울 수 없습니다. 다른 브랜치로 전환한 뒤 지우세요.")
+    r = git_run(repo, "branch", "-D" if force else "-d", branch.name)
+    if not r.ok:
+        if "not fully merged" in r.message:
+            raise NotMergedError(f"{branch.name} 에는 아직 병합되지 않은 커밋이 있습니다.")
+        raise GitError(r.message)
+
+
+class NotMergedError(GitError):
+    pass
+
+
+# ---------------------------------------------------------------- 태그
+
+def create_tag(repo: Path | str, name: str, sha: str, message: str = "") -> None:
+    """커밋에 태그를 붙인다. 설명을 주면 설명이 달린 태그(annotated)로 만든다."""
+    name = name.strip()
+    if not name:
+        raise GitError("태그 이름을 입력하세요")
+    if git_run(repo, "rev-parse", "-q", "--verify", f"refs/tags/{name}").ok:
+        raise GitError(f"이미 있는 태그입니다: {name}")
+    git(repo, "tag", *(["-a", "-m", message.strip()] if message.strip() else []), name, sha)
+
+
+def push_tag(repo: Path | str, name: str) -> None:
+    r = git_run(repo, "push", "-q", "origin", f"refs/tags/{name}", timeout=NET_TIMEOUT)
+    if not r.ok:
+        raise GitError(f"태그는 만들었지만 원격에 올리지 못했습니다: {r.message}")
+

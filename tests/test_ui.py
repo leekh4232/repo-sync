@@ -416,6 +416,63 @@ def test_file_history_compare_versions(window, world):
     d2.close()
 
 
+def add_repo(world, name):
+    r = world.home / name
+    g(world.home, "clone", "-q", str(world.remote), name)
+    return r
+
+
+def test_find_and_filter_repos(window, world):
+    second = add_repo(world, "second")
+    write(second, "x.txt", "x\n")
+    window.refresh()
+    ex = window.explorer
+    wait(lambda: len(ex.statuses) == 2)
+    shown = lambda: [top(window, i).text(0) for i in range(2) if not top(window, i).isHidden()]
+    assert shown() == ["mine", "second"]
+    ex.search.setText("SEC")
+    assert shown() == ["second"]
+    ex.check_all.click()  # 보이는 것만 체크된다
+    assert ex.checked == {second}
+    ex.search.clear()
+    assert shown() == ["mine", "second"] and not ex.check_all.isChecked()
+    ex.filter.setCurrentIndex(ex.filter.findText("변경 있음"))
+    assert shown() == ["second"]
+    ex.filter.setCurrentIndex(ex.filter.findText("뒤처짐"))
+    assert shown() == [] and ex.checked_repos() == []  # 가려진 저장소는 체크되어 있어도 대상이 아니다
+    ex.filter.setCurrentIndex(0)
+    assert ex.checked_repos() == [second]
+    ex.navigate(world.mine)
+    assert not ex.find_row.isVisibleTo(ex)
+
+
+def test_branch_merge_delete_and_tag(window, world, monkeypatch):
+    from repo_sync.ui import repo_panel
+    monkeypatch.setattr(repo_panel, "warn", lambda *a: None)
+    g(world.mine, "switch", "-q", "-c", "feature")
+    commit(world.mine, "f.txt", "f\n", "feature work")
+    g(world.mine, "switch", "-q", "main")
+    panel = select_repo(window)
+    panel.tabs.setCurrentWidget(panel.branches)
+    tab = panel.branches
+
+    def pick(name):
+        local = tab.tree.topLevelItem(0)
+        item = next(local.child(i) for i in range(local.childCount()) if local.child(i).text(0).endswith(name))
+        tab.tree.setCurrentItem(item)
+
+    pick("feature")
+    tab.merge()
+    assert (world.mine / "f.txt").exists() and panel.sub.text() == "↑1"
+    pick("feature")
+    tab.delete()
+    assert tab.tree.topLevelItem(0).childCount() == 1
+    panel.tabs.setCurrentWidget(panel.history)
+    panel.history.add_tag("v0.9", push=True)
+    wait(lambda: g(world.remote, "tag", "--list") == "v0.9")
+    assert "v0.9" in panel.history.commits.topLevelItem(0).text(1)
+
+
 def test_clone_dialog(window, world, monkeypatch):
     repos = [GH.RemoteRepo("me/remote", str(world.remote), "설명", False),
              GH.RemoteRepo("me/other", "git@github.com:me/other.git", "", True)]
