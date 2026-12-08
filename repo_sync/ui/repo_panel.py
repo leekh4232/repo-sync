@@ -1,0 +1,558 @@
+"""오른쪽 패널: 고른 저장소의 변경·히스토리·브랜치·Pages·파일 보기."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QHBoxLayout, QInputDialog, QLabel,
+                               QLineEdit, QListWidget, QListWidgetItem, QPushButton, QSplitter,
+                               QStackedWidget, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
+                               QWidget)
+
+from ..core import git as G
+from ..core import github as GH
+from ..core import sync as S
+from ..core.sync import Outcome
+from .common import TextView, run_async, warn
+
+_DATA = Qt.ItemDataRole.UserRole
+_CODE_LABEL = {"M": "수정", "A": "추가", "D": "삭제", "R": "이름 변경", "C": "복사",
+               "T": "종류 변경", "?": "새 파일", "U": "충돌"}
+
+
+def _file_item(change: G.FileChange) -> QListWidgetItem:
+    label = _CODE_LABEL.get(change.code, change.code)
+    name = f"{change.orig} → {change.path}" if change.orig else change.path
+    item = QListWidgetItem(f"[{label}] {name}")
+    item.setData(_DATA, change)
+    return item
+
+
+class ChangesTab(QWidget):
+    changed = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.repo: Path | None = None
+        self.unstaged = QListWidget()
+        self.staged = QListWidget()
+        for w in (self.unstaged, self.staged):
+            w.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        self.unstaged.itemSelectionChanged.connect(lambda: self._show(self.unstaged, self.staged))
+        self.staged.itemSelectionChanged.connect(lambda: self._show(self.staged, self.unstaged))
+
+        def column(title, view, *buttons):
+            box = QWidget()
+            lay = QVBoxLayout(box)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.addWidget(QLabel(title))
+            lay.addWidget(view)
+            row = QHBoxLayout()
+            for text, slot in buttons:
+                b = QPushButton(text)
+                b.clicked.connect(slot)
+                row.addWidget(b)
+            row.addStretch()
+            lay.addLayout(row)
+            return box
+
+        lists = QSplitter(Qt.Orientation.Horizontal)
+        lists.addWidget(column("변경된 파일", self.unstaged,
+                               ("스테이지 →", lambda: self._stage(False)),
+                               ("모두 스테이지", lambda: self._stage(True))))
+        lists.addWidget(column("스테이지된 파일 (커밋 대상)", self.staged,
+                               ("← 언스테이지", lambda: self._unstage(False)),
+                               ("모두 언스테이지", lambda: self._unstage(True))))
+        self.diff = TextView(diff=True)
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.addWidget(lists)
+        split.addWidget(self.diff)
+        split.setSizes([220, 320])
+
+        self.message = QLineEdit(placeholderText="커밋 메시지")
+        self.message.returnPressed.connect(self._commit)
+        commit_btn = QPushButton("커밋")
+        commit_btn.clicked.connect(self._commit)
+        row = QHBoxLayout()
+        row.addWidget(self.message)
+        row.addWidget(commit_btn)
+
+        lay = QVBoxLayout(self)
+        lay.addWidget(split)
+        lay.addLayout(row)
+
+    def load(self, repo: Path, st: G.RepoStatus) -> None:
+        self.repo = repo
+        for view, changes in ((self.unstaged, st.unstaged), (self.staged, st.staged)):
+            view.blockSignals(True)
+            view.clear()
+            for c in changes:
+                view.addItem(_file_item(c))
+            view.blockSignals(False)
+        for path in st.conflicted:
+            self.unstaged.addItem(_file_item(G.FileChange(path, "U")))
+        self.diff.clear()
+
+    def _show(self, view: QListWidget, other: QListWidget) -> None:
+        items = view.selectedItems()
+        if not items:
+            return
+        other.blockSignals(True)
+        other.clearSelection()
+        other.blockSignals(False)
+        c: G.FileChange = items[0].data(_DATA)
+        try:
+            self.diff.setPlainText(G.working_diff(self.repo, c.path, staged=view is self.staged,
+                                                  untracked=c.code == "?"))
+        except G.GitError as e:
+            self.diff.setPlainText(str(e))
+
+    @staticmethod
+    def _paths(view: QListWidget, everything: bool) -> list[str]:
+        items = [view.item(i) for i in range(view.count())] if everything else view.selectedItems()
+        paths = []
+        for it in items:
+            c: G.FileChange = it.data(_DATA)
+            paths += [c.path] + ([c.orig] if c.orig else [])
+        return paths
+
+    def _run(self, fn, *args) -> None:
+        try:
+            fn(self.repo, *args)
+        except G.GitError as e:
+            warn(self, "git 오류", str(e))
+        self.changed.emit()
+
+    def _stage(self, everything: bool) -> None:
+        self._run(G.stage, self._paths(self.unstaged, everything))
+
+    def _unstage(self, everything: bool) -> None:
+        self._run(G.unstage, self._paths(self.staged, everything))
+
+    def _commit(self) -> None:
+        if self.staged.count() == 0:
+            warn(self, "커밋", "스테이지된 파일이 없습니다. 커밋할 파일을 먼저 스테이지하세요.")
+            return
+        try:
+            G.commit(self.repo, self.message.text())
+            self.message.clear()
+        except G.GitError as e:
+            warn(self, "커밋 실패", str(e))
+        self.changed.emit()
+
+
+class HistoryTab(QWidget):
+    PAGE = 300
+
+    def __init__(self):
+        super().__init__()
+        self.repo: Path | None = None
+        self.commits = QTreeWidget()
+        self.commits.setHeaderLabels(["그래프", "메시지", "작성자", "날짜", "해시"])
+        self.commits.setRootIsDecorated(False)
+        self.commits.setUniformRowHeights(True)
+        for col, width in enumerate([60, 300, 90, 125]):
+            self.commits.setColumnWidth(col, width)
+        self.commits.currentItemChanged.connect(self._commit_selected)
+        self.more = QPushButton("이전 커밋 더 불러오기")
+        self.more.clicked.connect(self._load_more)
+        self.files = QListWidget()
+        self.files.currentItemChanged.connect(self._file_selected)
+        self.diff = TextView(diff=True)
+
+        top = QWidget()
+        tl = QVBoxLayout(top)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.addWidget(self.commits)
+        tl.addWidget(self.more)
+        bottom = QSplitter(Qt.Orientation.Horizontal)
+        bottom.addWidget(self.files)
+        bottom.addWidget(self.diff)
+        bottom.setSizes([240, 560])
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.addWidget(top)
+        split.addWidget(bottom)
+        split.setSizes([280, 300])
+        QVBoxLayout(self).addWidget(split)
+
+    def load(self, repo: Path, _st: G.RepoStatus) -> None:
+        self.repo = repo
+        self.commits.clear()
+        self.files.clear()
+        self.diff.clear()
+        self._append(G.log(repo, self.PAGE))
+        if self.commits.topLevelItemCount():
+            self.commits.setCurrentItem(self.commits.topLevelItem(0))
+
+    def _append(self, commits: list[G.Commit]) -> None:
+        mono = QFont(self.diff.font())
+        for c in commits:
+            subject = f"[{c.refs}] {c.subject}" if c.refs else c.subject
+            item = QTreeWidgetItem([c.graph, subject, c.author, c.date, c.short])
+            item.setFont(0, mono)
+            item.setData(0, _DATA, c.sha)
+            self.commits.addTopLevelItem(item)
+        self.more.setVisible(len(commits) == self.PAGE)
+
+    def _load_more(self) -> None:
+        self._append(G.log(self.repo, self.PAGE, skip=self.commits.topLevelItemCount()))
+
+    def _commit_selected(self, item: QTreeWidgetItem | None, _prev) -> None:
+        self.files.clear()
+        self.diff.clear()
+        if item is None:
+            return
+        try:
+            for c in G.commit_files(self.repo, item.data(0, _DATA)):
+                self.files.addItem(_file_item(c))
+        except G.GitError as e:
+            self.diff.setPlainText(str(e))
+        if self.files.count():
+            self.files.setCurrentRow(0)
+
+    def _file_selected(self, item: QListWidgetItem | None, _prev) -> None:
+        commit = self.commits.currentItem()
+        if item is None or commit is None:
+            return
+        try:
+            self.diff.setPlainText(G.commit_diff(self.repo, commit.data(0, _DATA), item.data(_DATA).path))
+        except G.GitError as e:
+            self.diff.setPlainText(str(e))
+
+
+class BranchTab(QWidget):
+    changed = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.repo: Path | None = None
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["브랜치", "추적 브랜치", "최근 커밋"])
+        self.tree.setColumnWidth(0, 240)
+        self.tree.setColumnWidth(1, 160)
+        self.tree.itemDoubleClicked.connect(lambda *_: self._switch())
+        switch_btn = QPushButton("이 브랜치로 전환")
+        switch_btn.clicked.connect(self._switch)
+        new_btn = QPushButton("새 브랜치 만들기…")
+        new_btn.clicked.connect(self._create)
+        row = QHBoxLayout()
+        row.addWidget(switch_btn)
+        row.addWidget(new_btn)
+        row.addStretch()
+        lay = QVBoxLayout(self)
+        lay.addWidget(self.tree)
+        lay.addLayout(row)
+
+    def load(self, repo: Path, _st: G.RepoStatus) -> None:
+        self.repo = repo
+        self.tree.clear()
+        groups = {False: QTreeWidgetItem(["로컬"]), True: QTreeWidgetItem(["원격"])}
+        try:
+            found = G.branches(repo)
+        except G.GitError:
+            found = []
+        for b in found:
+            item = QTreeWidgetItem([("● " if b.current else "") + b.name, b.upstream,
+                                    f"{b.short} {b.subject}"])
+            item.setData(0, _DATA, b)
+            if b.current:
+                bold = item.font(0)
+                bold.setBold(True)
+                item.setFont(0, bold)
+            groups[b.remote].addChild(item)
+        self.tree.addTopLevelItems(list(groups.values()))
+        self.tree.expandAll()
+
+    def _switch(self) -> None:
+        item = self.tree.currentItem()
+        branch = item.data(0, _DATA) if item else None
+        if branch is None or branch.current:
+            return
+        try:
+            G.switch_branch(self.repo, branch)
+        except G.GitError as e:
+            warn(self, "브랜치 전환 실패", str(e))
+        self.changed.emit()
+
+    def _create(self) -> None:
+        name, ok = QInputDialog.getText(self, "새 브랜치", "브랜치 이름 (만든 뒤 바로 전환합니다)")
+        if not ok:
+            return
+        try:
+            G.create_branch(self.repo, name)
+        except G.GitError as e:
+            warn(self, "브랜치 만들기 실패", str(e))
+        self.changed.emit()
+
+
+class PagesTab(QWidget):
+    SOURCES = [("브랜치에서 배포", "legacy"), ("GitHub Actions", "workflow")]
+
+    def __init__(self):
+        super().__init__()
+        self.repo: Path | None = None
+        self.slug: str | None = None
+        self.gh_state: tuple[bool, str] | None = None  # None 이면 아직 확인 중
+        self.notice = QLabel()
+        self.notice.setWordWrap(True)
+        self.repo_label = QLabel()
+        self.state_label = QLabel()
+        self.url_label = QLabel()
+        self.url_label.setOpenExternalLinks(True)
+        self.url_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.enabled = QCheckBox("GitHub Pages 사용")
+        self.source = QComboBox()
+        for label, value in self.SOURCES:
+            self.source.addItem(label, value)
+        self.branch = QComboBox()
+        self.folder = QComboBox()
+        self.folder.addItems(["/", "/docs"])
+        self.apply_btn = QPushButton("적용")
+        self.apply_btn.clicked.connect(self._apply)
+        self.reload_btn = QPushButton("다시 읽기")
+        self.reload_btn.clicked.connect(self._fetch)
+        self.enabled.toggled.connect(self._sync_enabled)
+        self.source.currentIndexChanged.connect(self._sync_enabled)
+
+        self.form = QWidget()
+        form = QFormLayout(self.form)
+        form.addRow("GitHub 저장소", self.repo_label)
+        form.addRow("상태", self.state_label)
+        form.addRow("사이트 주소", self.url_label)
+        form.addRow("", self.enabled)
+        form.addRow("소스", self.source)
+        form.addRow("브랜치", self.branch)
+        form.addRow("폴더", self.folder)
+        row = QHBoxLayout()
+        row.addWidget(self.apply_btn)
+        row.addWidget(self.reload_btn)
+        row.addStretch()
+        form.addRow("", row)
+        lay = QVBoxLayout(self)
+        lay.addWidget(self.notice)
+        lay.addWidget(self.form)
+        lay.addStretch()
+
+    def load(self, repo: Path, _st: G.RepoStatus) -> None:
+        self.repo = repo
+        self.slug = GH.repo_slug(repo)
+        self.repo_label.setText(self.slug or "")
+        problem = ""
+        if self.gh_state is None:
+            problem = "gh CLI 상태를 확인하는 중입니다…"
+        elif not self.gh_state[0]:
+            problem = self.gh_state[1]
+        elif not self.slug:
+            problem = "이 저장소의 origin 이 GitHub 저장소가 아니어서 Pages 를 설정할 수 없습니다."
+        self.notice.setText(problem)
+        self.notice.setVisible(bool(problem))
+        self.form.setVisible(not problem)
+        if problem:
+            return
+        self.branch.clear()
+        try:
+            found = G.branches(repo)
+        except G.GitError:
+            found = []
+        names = [b.name.split("/", 1)[1] for b in found if b.remote and b.name.startswith("origin/")]
+        self.branch.addItems(names or [b.name for b in found if not b.remote])
+        self._fetch()
+
+    def _busy(self, text: str) -> None:
+        self.state_label.setText(text)
+        self.form.setEnabled(False)
+
+    def _fetch(self) -> None:
+        slug = self.slug
+        self._busy("읽는 중…")
+        run_async(lambda: GH.pages_get(slug), lambda info: self._show(slug, info),
+                  lambda msg: self._failed(slug, msg))
+
+    def _show(self, slug: str, info: GH.PagesInfo) -> None:
+        if slug != self.slug:
+            return  # 그사이 다른 저장소를 고름
+        self.form.setEnabled(True)
+        self.enabled.setChecked(info.enabled)
+        if info.enabled:
+            self.state_label.setText("켜짐" + (f" ({info.status})" if info.status else ""))
+            self.url_label.setText(f'<a href="{info.url}">{info.url}</a>')
+            self.source.setCurrentIndex(self.source.findData(info.build_type))
+            if info.branch:
+                if self.branch.findText(info.branch) < 0:
+                    self.branch.addItem(info.branch)
+                self.branch.setCurrentText(info.branch)
+            self.folder.setCurrentText(info.path or "/")
+        else:
+            self.state_label.setText("꺼짐")
+            self.url_label.setText("")
+        self._sync_enabled()
+
+    def _failed(self, slug: str, message: str) -> None:
+        if slug != self.slug:
+            return
+        self.form.setEnabled(True)
+        self.state_label.setText("읽기 실패")
+        warn(self, "GitHub Pages", message)
+
+    def _sync_enabled(self) -> None:
+        on = self.enabled.isChecked()
+        by_branch = self.source.currentData() == "legacy"
+        self.source.setEnabled(on)
+        self.branch.setEnabled(on and by_branch)
+        self.folder.setEnabled(on and by_branch)
+
+    def _apply(self) -> None:
+        slug = self.slug
+        if self.enabled.isChecked():
+            args = (slug, self.source.currentData(), self.branch.currentText(), self.folder.currentText())
+            job = lambda: GH.pages_apply(*args)
+        else:
+            job = lambda: (GH.pages_disable(slug), GH.PagesInfo(enabled=False))[1]
+        self._busy("적용하는 중…")
+        run_async(job, lambda info: self._show(slug, info), lambda msg: self._failed(slug, msg))
+
+
+class FileTab(QWidget):
+    LIMIT = 2_000_000
+
+    def __init__(self):
+        super().__init__()
+        self.path_label = QLabel("왼쪽에서 파일을 고르면 내용이 보입니다.")
+        self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.view = TextView()
+        lay = QVBoxLayout(self)
+        lay.addWidget(self.path_label)
+        lay.addWidget(self.view)
+
+    def load(self, _repo: Path, _st: G.RepoStatus) -> None:
+        pass
+
+    def show_file(self, path: Path) -> None:
+        self.path_label.setText(str(path))
+        try:
+            if path.stat().st_size > self.LIMIT:
+                self.view.setPlainText("(파일이 커서 미리보기를 생략함)")
+                return
+            data = path.read_bytes()
+        except OSError as e:
+            self.view.setPlainText(str(e))
+            return
+        self.view.setPlainText("(바이너리 파일)" if G.is_binary(data)
+                               else data.decode("utf-8", errors="replace"))
+
+
+class RepoPanel(QWidget):
+    statusChanged = Signal(object)  # RepoStatus
+    conflictRequested = Signal(object, object, bool)  # 저장소, 커밋 메시지(None 가능), push 여부
+
+    def __init__(self):
+        super().__init__()
+        self.repo: Path | None = None
+        self.status: G.RepoStatus | None = None
+
+        self.title = QLabel()
+        font = self.title.font()
+        font.setPointSize(font.pointSize() + 4)
+        font.setBold(True)
+        self.title.setFont(font)
+        self.sub = QLabel()
+        self.busy = QLabel()
+        self.pull_btn = QPushButton("Pull")
+        self.push_btn = QPushButton("Push")
+        self.conflict_btn = QPushButton("충돌 해결…")
+        self.reload_btn = QPushButton("새로 고침")
+        self.pull_btn.clicked.connect(lambda: self._network("pull 하는 중…", S.pull_repo))
+        self.push_btn.clicked.connect(lambda: self._network("push 하는 중…", S.push_repo))
+        self.conflict_btn.clicked.connect(
+            lambda: self.conflictRequested.emit(self.repo, None, False))
+        self.reload_btn.clicked.connect(self.reload)
+
+        head = QHBoxLayout()
+        names = QVBoxLayout()
+        names.addWidget(self.title)
+        names.addWidget(self.sub)
+        head.addLayout(names, 1)
+        for w in (self.busy, self.conflict_btn, self.pull_btn, self.push_btn, self.reload_btn):
+            head.addWidget(w)
+
+        self.changes = ChangesTab()
+        self.history = HistoryTab()
+        self.branches = BranchTab()
+        self.pages = PagesTab()
+        self.file = FileTab()
+        self.tabs = QTabWidget()
+        for tab, label in ((self.changes, "변경 사항"), (self.history, "히스토리"),
+                           (self.branches, "브랜치"), (self.pages, "GitHub Pages"),
+                           (self.file, "파일")):
+            self.tabs.addTab(tab, label)
+        self.tabs.currentChanged.connect(lambda _i: self._load_tab())
+        self.changes.changed.connect(self.reload)
+        self.branches.changed.connect(self.reload)
+
+        body = QWidget()
+        bl = QVBoxLayout(body)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.addLayout(head)
+        bl.addWidget(self.tabs)
+        empty = QLabel("왼쪽에서 저장소를 고르면 여기에서 관리할 수 있습니다.")
+        empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(empty)
+        self.stack.addWidget(body)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.stack)
+
+    def set_gh_state(self, state: tuple[bool, str]) -> None:
+        self.pages.gh_state = state
+        if self.repo and self.tabs.currentWidget() is self.pages:
+            self._load_tab()
+
+    def set_repo(self, repo: Path | None) -> None:
+        self.repo = repo
+        self.stack.setCurrentIndex(1 if repo else 0)
+        if repo:
+            self.reload()
+
+    def show_file(self, path: Path, switch: bool) -> None:
+        self.file.show_file(path)
+        if switch:
+            self.tabs.setCurrentWidget(self.file)
+
+    def reload(self) -> None:
+        if not self.repo:
+            return
+        st = self.status = G.get_status(self.repo)
+        self.title.setText(self.repo.name)
+        branch = st.branch or "분리된 HEAD"
+        tracking = f" → {st.upstream}" if st.upstream else ""
+        self.sub.setText(f"{branch}{tracking}   ·   {G.status_text(st)}")
+        self.conflict_btn.setVisible(st.in_progress == "merge")
+        self._load_tab()
+        self.statusChanged.emit(st)
+
+    def _load_tab(self) -> None:
+        if self.repo and self.status:
+            self.tabs.currentWidget().load(self.repo, self.status)
+
+    def _network(self, label: str, fn) -> None:
+        repo = self.repo
+        self.busy.setText(label)
+        self.pull_btn.setEnabled(False)
+        self.push_btn.setEnabled(False)
+        run_async(lambda: fn(repo), lambda r: self._network_done(repo, r),
+                  lambda msg: self._network_done(repo, S.SyncResult(repo, Outcome.FAILED, msg)))
+
+    def _network_done(self, repo: Path, result: S.SyncResult) -> None:
+        self.busy.setText("")
+        self.pull_btn.setEnabled(True)
+        self.push_btn.setEnabled(True)
+        if repo == self.repo:
+            self.reload()
+        if result.outcome is Outcome.CONFLICT:
+            self.conflictRequested.emit(repo, None, False)
+        elif result.outcome is not Outcome.SUCCESS:
+            warn(self, f"{repo.name}: {result.outcome.value}", result.detail)
+        else:
+            self.busy.setText(result.detail)

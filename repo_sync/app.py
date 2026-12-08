@@ -1,0 +1,44 @@
+"""프로그램 시작점."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+
+from .core import settings
+
+
+def _first_home() -> Path | None:
+    """처음 실행할 때 홈 폴더를 고르게 한다."""
+    default = settings.DEFAULT_HOME
+    QMessageBox.information(
+        None, "repo-sync",
+        "관리할 git 저장소들이 들어 있는 홈 폴더를 고르세요.\n"
+        f"기본값은 {default} 이며, 나중에 「홈 폴더 변경」으로 바꿀 수 있습니다.")
+    start = default if default.is_dir() else Path.home()
+    chosen = QFileDialog.getExistingDirectory(None, "홈 폴더 선택", str(start))
+    if chosen:
+        return Path(chosen)
+    return default if default.is_dir() else None
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    app.setApplicationName("repo-sync")
+    home = settings.get_home()
+    if home is None or not home.is_dir():
+        home = _first_home()
+        if home is None:
+            return 0
+        settings.set_home(home)
+
+    from .ui.main_window import MainWindow
+
+    window = MainWindow(home)
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

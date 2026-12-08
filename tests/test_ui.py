@@ -1,0 +1,210 @@
+"""화면 동작 확인. 창을 띄우지 않는 offscreen 모드로 실제 위젯을 움직여 본다."""
+import time
+
+import pytest
+from conftest import commit, g, remote_change, write
+
+pytest.importorskip("PySide6")
+from PySide6.QtCore import QThreadPool, Qt  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from repo_sync.core import git as G  # noqa: E402
+from repo_sync.core import github as GH  # noqa: E402
+from repo_sync.core import sync as S  # noqa: E402
+from repo_sync.core.sync import Outcome  # noqa: E402
+from repo_sync.ui import dialogs  # noqa: E402
+from repo_sync.ui.main_window import MainWindow  # noqa: E402
+
+
+@pytest.fixture(scope="session")
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+def wait(cond, timeout=20):
+    end = time.time() + timeout
+    while time.time() < end:
+        QApplication.processEvents()
+        if cond():
+            return
+        time.sleep(0.01)
+    raise AssertionError("시간 안에 조건이 채워지지 않음")
+
+
+@pytest.fixture
+def window(app, world, monkeypatch):
+    monkeypatch.setattr(GH, "availability", lambda: (False, "테스트: gh 없음"))
+    monkeypatch.setattr(dialogs, "warn", lambda *a: None)
+    w = MainWindow(world.home)
+    wait(lambda: len(w.explorer.statuses) == 1 and w.gh_state is not None)
+    yield w
+    QThreadPool.globalInstance().waitForDone()
+    w.close()
+
+
+def top(w, i=0):
+    return w.explorer.tree.topLevelItem(i)
+
+
+def test_scan_shows_repo_and_status(window, world):
+    assert top(window).text(0) == "mine" and top(window).text(1) == "최신"
+    write(world.mine, "new.txt", "n\n")
+    window.refresh()
+    wait(lambda: top(window).text(1) == "변경 1")
+    assert "변경 있음 1" in window.statusBar().currentMessage()
+
+
+def test_navigate_like_file_explorer(window, world):
+    write(world.mine, "docs/guide.md", "# guide\n")
+    ex = window.explorer
+    ex.tree.setCurrentItem(top(window))
+    assert window.panel.repo == world.mine
+    # 펼치면 저장소 안의 파일·폴더가 보인다 (.git 은 숨김)
+    top(window).setExpanded(True)
+    names = [top(window).child(i).text(0) for i in range(top(window).childCount())]
+    assert names == ["docs", "a.txt"]
+    # 두 번 눌러 안으로 들어가고, 뒤로·위로 이동한다
+    ex.navigate(world.mine / "docs")
+    assert ex.path_label.text() == str(world.mine / "docs") and top(window).text(0) == "guide.md"
+    assert ex.current_repo() == world.mine
+    ex.tree.setCurrentItem(top(window))
+    assert "# guide" in window.panel.file.view.toPlainText()
+    ex.go_up()
+    assert ex.root == world.mine
+    ex.go_up()
+    assert ex.root is None and top(window).text(0) == "mine"
+    ex.go_back()
+    assert ex.root == world.mine
+    assert window.panel.repo == world.mine
+
+
+def test_changes_tab_stage_and_commit(window, world):
+    write(world.mine, "a.txt", "edited\n")
+    window.explorer.tree.setCurrentItem(top(window))
+    tab = window.panel.changes
+    assert tab.unstaged.count() == 1 and tab.staged.count() == 0
+    tab.unstaged.setCurrentRow(0)
+    assert "+edited" in tab.diff.toPlainText()
+    tab._stage(True)
+    assert tab.unstaged.count() == 0 and tab.staged.count() == 1
+    tab._unstage(True)
+    assert tab.staged.count() == 0
+    tab._stage(True)
+    tab.message.setText("화면에서 커밋")
+    tab._commit()
+    assert g(world.mine, "log", "-1", "--format=%s") == "화면에서 커밋"
+    assert top(window).text(1) == "↑1"
+    assert "↑1" in window.panel.sub.text()
+
+
+def test_history_and_branch_tabs(window, world):
+    commit(world.mine, "b.txt", "b\n", "둘째")
+    window.explorer.tree.setCurrentItem(top(window))
+    panel = window.panel
+    panel.tabs.setCurrentWidget(panel.history)
+    h = panel.history
+    assert h.commits.topLevelItemCount() == 2 and "둘째" in h.commits.topLevelItem(0).text(1)
+    assert h.files.count() == 1 and "+b" in h.diff.toPlainText()
+    panel.tabs.setCurrentWidget(panel.branches)
+    G.create_branch(world.mine, "feature")
+    panel.reload()
+    local = panel.branches.tree.topLevelItem(0)
+    assert [local.child(i).text(0) for i in range(local.childCount())] == ["● feature", "main"]
+    panel.branches.tree.setCurrentItem(local.child(1))
+    panel.branches._switch()
+    assert G.get_status(world.mine).branch == "main"
+
+
+def test_pages_tab_disabled_without_gh(window, world):
+    window.explorer.tree.setCurrentItem(top(window))
+    window.panel.tabs.setCurrentWidget(window.panel.pages)
+    pages = window.panel.pages
+    assert pages.notice.text() == "테스트: gh 없음" and not pages.form.isVisibleTo(pages)
+
+
+def test_pages_tab_reads_and_applies(window, world, monkeypatch):
+    state = {"info": GH.PagesInfo(enabled=False), "applied": None}
+    monkeypatch.setattr(GH, "pages_get", lambda slug: state["info"])
+
+    def apply(slug, build_type, branch, path):
+        state["applied"] = (slug, build_type, branch, path)
+        state["info"] = GH.PagesInfo(True, "https://me.github.io/site/", build_type, branch, path, "built")
+        return state["info"]
+
+    monkeypatch.setattr(GH, "pages_apply", apply)
+    g(world.mine, "remote", "set-url", "origin", "git@github.com:me/site.git")
+    window.panel.pages.gh_state = (True, "")
+    window.explorer.tree.setCurrentItem(top(window))
+    window.panel.tabs.setCurrentWidget(window.panel.pages)
+    pages = window.panel.pages
+    wait(lambda: pages.state_label.text() == "꺼짐")
+    assert pages.repo_label.text() == "me/site" and pages.branch.currentText() == "main"
+    pages.enabled.setChecked(True)
+    pages.folder.setCurrentText("/docs")
+    pages._apply()
+    wait(lambda: pages.state_label.text().startswith("켜짐"))
+    assert state["applied"] == ("me/site", "legacy", "main", "/docs")
+    assert "https://me.github.io/site/" in pages.url_label.text()
+
+
+def run_sync(window, world):
+    dialog = dialogs.SyncDialog(window, world.home, [])
+    dialog.message.setText("sync from ui")
+    dialog._start()
+    wait(lambda: not dialog._running)
+    return dialog
+
+
+def test_sync_dialog_lists_results(window, world):
+    remote_change(world, "r.txt", "r\n")
+    write(world.mine, "local.txt", "l\n")
+    # 창을 띄운 뒤에 생긴 저장소도 실행할 때 다시 훑어 찾는다
+    late = world.home / "late"
+    g(world.tmp, "init", "-q", str(late))
+    dialog = run_sync(window, world)
+    rows = {dialog.tree.topLevelItem(i).text(0): (dialog.tree.topLevelItem(i).text(1),
+                                                  dialog.tree.topLevelItem(i).text(2))
+            for i in range(dialog.tree.topLevelItemCount())}
+    assert rows == {"mine": ("성공", "pull → 커밋 → push"), "late": ("건너뜀", "추적 브랜치 없음")}
+    assert dialog.summary.text() == "끝 — 저장소 2개: 성공 1 · 건너뜀 1 · 실패 0 · 충돌 0"
+    assert g(world.remote, "log", "-1", "--format=%s", "main") == "sync from ui"
+
+
+def test_conflict_dialog_resolve_and_abort(window, world):
+    remote_change(world, "a.txt", "theirs\n")
+    commit(world.mine, "a.txt", "mine\n")
+    pre = S.head_sha(world.mine)
+    sync = run_sync(window, world)
+    assert sync.tree.topLevelItem(0).text(1) == "충돌"
+
+    d = dialogs.ConflictDialog(window, world.mine, "sync from ui", push=True)
+    assert d.files.count() == 1 and d.files.item(0).text().startswith("● 미해결")
+    assert d.ours.toPlainText() == "mine\n" and d.theirs.toPlainText() == "theirs\n"
+    assert "<<<<<<<" in d.merged.toPlainText() and not d.finish_btn.isEnabled()
+    d._choose("theirs")
+    assert d.files.item(0).text().startswith("✔ 원격 것") and d.finish_btn.isEnabled()
+    d.merged.setPlainText("both\n")
+    d._save_manual()
+    assert d.files.item(0).text().startswith("✔ 직접 편집")
+    # 취소하면 pull 전으로 돌아간다
+    S.abort_sync(world.mine)
+    assert S.head_sha(world.mine) == pre and G.get_status(world.mine).in_progress is None
+
+    run_sync(window, world)
+    d = dialogs.ConflictDialog(window, world.mine, "sync from ui", push=True)
+    d._choose("ours")
+    d._finish()
+    wait(lambda: d.result is not None)
+    assert d.result.outcome is Outcome.SUCCESS and d.result.steps[-1] == "push"
+    assert g(world.remote, "show", "main:a.txt") == "mine"
+
+
+def test_create_dialog_makes_local_repo(window, world):
+    d = dialogs.CreateDialog(window, world.home, (False, "gh 없음"))
+    assert not d.github.isEnabled() and d.notice.text() == "gh 없음"
+    d.name.setText("새 프로젝트")
+    d._create()
+    wait(lambda: d.created is not None)
+    assert (world.home / "새 프로젝트" / "README.md").exists()
+    window.refresh()
+    wait(lambda: len(window.explorer.statuses) == 2)

@@ -143,7 +143,9 @@ def commit_all(repo: Path | str, message: str) -> bool:
 
 def _merge_upstream(repo: Path | str) -> tuple[str, str]:
     """추적 브랜치를 병합한다. ('ok' | 'conflict' | 'refused', 메시지)"""
-    r = git_run(repo, "merge", "--no-edit", "@{u}", timeout=NET_TIMEOUT)
+    # 충돌 표시에 @{u} 대신 origin/main 같은 이름이 찍히도록 이름을 풀어서 넘긴다
+    upstream = git(repo, "rev-parse", "--abbrev-ref", "@{u}").strip()
+    r = git_run(repo, "merge", "--no-edit", upstream, timeout=NET_TIMEOUT)
     if r.ok:
         return "ok", ""
     if in_progress(repo) == "merge":

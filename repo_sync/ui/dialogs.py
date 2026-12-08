@@ -1,0 +1,463 @@
+"""대화 상자: 일괄 동기화, 충돌 해결, 새 저장소."""
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QBrush
+from PySide6.QtWidgets import (QCheckBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
+                               QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QProgressBar,
+                               QPushButton, QRadioButton, QSplitter, QTreeWidget, QTreeWidgetItem,
+                               QVBoxLayout, QWidget)
+
+from ..core import create as C
+from ..core import git as G
+from ..core import github as GH
+from ..core import sync as S
+from ..core.sync import Outcome
+from .common import BLUE, GRAY, GREEN, RED, TextView, run_async, warn
+
+_DATA = Qt.ItemDataRole.UserRole
+_OUTCOME_COLOR = {Outcome.SUCCESS: GREEN, Outcome.SKIPPED: GRAY, Outcome.FAILED: RED,
+                  Outcome.CONFLICT: RED}
+_CHOICE_LABEL = {"ours": "내 것", "theirs": "원격 것", "manual": "직접 편집"}
+
+
+class ConflictDialog(QDialog):
+    """충돌 파일마다 내 것 / 원격 것 / 직접 편집 중 하나를 고르게 한다."""
+
+    def __init__(self, parent, repo: Path, message: str | None, push: bool):
+        super().__init__(parent)
+        self.repo, self.message = repo, message
+        self.result: S.SyncResult | None = None
+        self.aborted = False
+        self.setWindowTitle(f"충돌 해결 — {repo.name}")
+        self.resize(1200, 720)
+
+        self.files = QListWidget()
+        self.files.currentItemChanged.connect(lambda *_: self._show_file())
+        self.ours = TextView()
+        self.theirs = TextView()
+        self.merged = TextView(read_only=False)
+
+        def pane(title, view, button_text, slot):
+            box = QWidget()
+            lay = QVBoxLayout(box)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.addWidget(QLabel(title))
+            lay.addWidget(view)
+            button = QPushButton(button_text)
+            button.clicked.connect(slot)
+            lay.addWidget(button)
+            return box, button
+
+        ours_box, self.ours_btn = pane("내 것 (이 컴퓨터)", self.ours, "내 것 사용",
+                                       lambda: self._choose("ours"))
+        theirs_box, self.theirs_btn = pane("원격 것", self.theirs, "원격 것 사용",
+                                           lambda: self._choose("theirs"))
+        merged_box, self.manual_btn = pane("결과 (직접 고칠 수 있음)", self.merged,
+                                           "직접 편집한 결과로 저장", self._save_manual)
+        panes = QSplitter(Qt.Orientation.Horizontal)
+        for box in (ours_box, theirs_box, merged_box):
+            panes.addWidget(box)
+
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.addWidget(QLabel("충돌 파일"))
+        ll.addWidget(self.files)
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.addWidget(left)
+        split.addWidget(panes)
+        split.setSizes([260, 940])
+
+        self.summary = QLabel()
+        self.push_check = QCheckBox("마무리한 뒤 push 까지 하기")
+        self.push_check.setChecked(push)
+        abort_btn = QPushButton("취소(되돌리기)")
+        abort_btn.setToolTip("병합을 취소하고 pull 전 상태로 돌아갑니다")
+        abort_btn.clicked.connect(self._abort)
+        later_btn = QPushButton("나중에 하기")
+        later_btn.setToolTip("충돌 상태를 그대로 두고 창만 닫습니다")
+        later_btn.clicked.connect(self.reject)
+        self.finish_btn = QPushButton("해결 완료")
+        self.finish_btn.setDefault(True)
+        self.finish_btn.clicked.connect(self._finish)
+        bottom = QHBoxLayout()
+        bottom.addWidget(self.summary, 1)
+        bottom.addWidget(self.push_check)
+        for b in (abort_btn, later_btn, self.finish_btn):
+            bottom.addWidget(b)
+        self.buttons = [abort_btn, later_btn, self.finish_btn, self.ours_btn, self.theirs_btn,
+                        self.manual_btn]
+
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("자동으로 풀지 않습니다. 파일마다 어느 쪽을 남길지 고른 뒤 「해결 완료」를 누르세요."))
+        lay.addWidget(split, 1)
+        lay.addLayout(bottom)
+        self._reload(select=0)
+
+    def _reload(self, select: int | None = None) -> None:
+        row = self.files.currentRow() if select is None else select
+        entries = S.conflict_files(self.repo)
+        self.files.blockSignals(True)
+        self.files.clear()
+        for f in entries:
+            mark = f"✔ {_CHOICE_LABEL.get(f.choice, '해결됨')}" if f.resolved else "● 미해결"
+            item = QListWidgetItem(f"{mark}   {f.path}")
+            item.setData(_DATA, f.path)
+            item.setForeground(QBrush(GREEN if f.resolved else RED))
+            self.files.addItem(item)
+        self.files.blockSignals(False)
+        left = sum(not f.resolved for f in entries)
+        self.summary.setText(f"충돌 파일 {len(entries)}개 중 {len(entries) - left}개 고름"
+                             + (f" · 남은 파일 {left}개" if left else " · 모두 골랐습니다"))
+        self.finish_btn.setEnabled(left == 0)
+        if entries:
+            self.files.setCurrentRow(min(max(row, 0), len(entries) - 1))
+        self._show_file()
+
+    def _current(self) -> str | None:
+        item = self.files.currentItem()
+        return item.data(_DATA) if item else None
+
+    def _show_file(self) -> None:
+        file = self._current()
+        editable = False
+        for view, side in ((self.ours, "ours"), (self.theirs, "theirs"), (self.merged, "result")):
+            text, ok = S.decode_for_view(S.read_side(self.repo, file, side)) if file else ("", False)
+            view.setPlainText(text)
+            if side == "result":
+                editable = ok
+        self.merged.setReadOnly(not editable)
+        self.manual_btn.setEnabled(editable)
+        self.ours_btn.setEnabled(file is not None)
+        self.theirs_btn.setEnabled(file is not None)
+
+    def _apply(self, fn, *args) -> None:
+        try:
+            fn(self.repo, self._current(), *args)
+        except G.GitError as e:
+            warn(self, "git 오류", str(e))
+        self._reload()
+
+    def _choose(self, side: str) -> None:
+        self._apply(S.resolve_with, side)
+
+    def _save_manual(self) -> None:
+        text = self.merged.toPlainText()
+        if "<<<<<<<" in text or ">>>>>>>" in text:
+            answer = QMessageBox.question(self, "충돌 표시가 남아 있음",
+                                          "결과에 충돌 표시(<<<<<<<, >>>>>>>)가 남아 있습니다. 그대로 저장할까요?")
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self._apply(S.resolve_manual, text)
+
+    def _set_busy(self, busy: bool, text: str = "") -> None:
+        for b in self.buttons:
+            b.setEnabled(not busy)
+        if text:
+            self.summary.setText(text)
+
+    def _finish(self) -> None:
+        repo, message, push = self.repo, self.message, self.push_check.isChecked()
+        self._set_busy(True, "마무리하는 중…")
+        run_async(lambda: S.continue_after_conflict(repo, message if push else None, push),
+                  self._finished,
+                  lambda msg: self._finished(S.SyncResult(repo, Outcome.FAILED, msg)))
+
+    def _finished(self, result: S.SyncResult) -> None:
+        self._set_busy(False)
+        if result.outcome is Outcome.CONFLICT:
+            warn(self, "충돌 해결", result.detail)
+            self._reload()
+            return
+        self.result = result
+        if result.outcome is Outcome.FAILED:
+            warn(self, "충돌 해결", result.detail)
+        self.accept()
+
+    def _abort(self) -> None:
+        answer = QMessageBox.question(
+            self, "취소(되돌리기)",
+            "병합을 취소하고 pull 전 상태로 돌아갑니다. 여기서 고른 내용은 사라집니다. 계속할까요?")
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            S.abort_sync(self.repo)
+        except G.GitError as e:
+            warn(self, "되돌리기 실패", str(e))
+            return
+        self.aborted = True
+        self.reject()
+
+
+class SyncDialog(QDialog):
+    """일괄 동기화: 실행할 때마다 홈 폴더를 다시 훑어 pull → 커밋 → push."""
+
+    def __init__(self, parent, home: Path, checked: list[Path]):
+        super().__init__(parent)
+        self.home, self.checked = home, checked
+        self._stop = threading.Event()
+        self._rows: dict[Path, QTreeWidgetItem] = {}
+        self._results: dict[Path, S.SyncResult] = {}
+        self._running = False
+        self.setWindowTitle("일괄 동기화")
+        self.resize(900, 600)
+
+        self.message = QLineEdit(S.default_commit_message())
+        self.all_radio = QRadioButton("모든 저장소")
+        self.checked_radio = QRadioButton(f"체크한 저장소 ({len(checked)}개)")
+        self.checked_radio.setEnabled(bool(checked))
+        (self.checked_radio if checked else self.all_radio).setChecked(True)
+        self.start_btn = QPushButton("동기화 시작")
+        self.start_btn.setDefault(True)
+        self.start_btn.clicked.connect(self._start)
+        self.stop_btn = QPushButton("중지")
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(self._request_stop)
+
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.addRow("커밋 메시지", self.message)
+        target = QHBoxLayout()
+        target.addWidget(self.all_radio)
+        target.addWidget(self.checked_radio)
+        target.addStretch()
+        target.addWidget(self.start_btn)
+        target.addWidget(self.stop_btn)
+        form.addRow("대상", target)
+
+        self.progress = QProgressBar()
+        self.progress.setValue(0)
+        self.summary = QLabel("저장소마다 pull → 커밋 → push 순서로 진행합니다. 충돌은 자동으로 풀지 않고 멈춥니다.")
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["저장소", "결과", "내용"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setColumnWidth(0, 240)
+        self.tree.setColumnWidth(1, 80)
+        self.tree.currentItemChanged.connect(lambda *_: self._sync_buttons())
+        self.tree.itemDoubleClicked.connect(lambda *_: self._resolve())
+        self.resolve_btn = QPushButton("고른 저장소의 충돌 해결…")
+        self.resolve_btn.setEnabled(False)
+        self.resolve_btn.clicked.connect(self._resolve)
+        close_btn = QPushButton("닫기")
+        close_btn.clicked.connect(self.close)
+        bottom = QHBoxLayout()
+        bottom.addWidget(self.resolve_btn)
+        bottom.addStretch()
+        bottom.addWidget(close_btn)
+
+        lay = QVBoxLayout(self)
+        lay.addLayout(form)
+        lay.addWidget(self.progress)
+        lay.addWidget(self.summary)
+        lay.addWidget(self.tree, 1)
+        lay.addLayout(bottom)
+
+    def _start(self) -> None:
+        message = self.message.text().strip()
+        if not message:
+            warn(self, "일괄 동기화", "커밋 메시지를 입력하세요.")
+            return
+        home = self.home
+        only = set(self.checked) if self.checked_radio.isChecked() else None
+        stop = self._stop
+        stop.clear()
+        self._rows.clear()
+        self._results.clear()
+        self.tree.clear()
+        self.progress.setRange(0, 0)  # 훑는 동안은 개수를 모른다
+        self._set_running(True)
+
+        def work(progress):
+            repos = G.find_repos(home)  # 실행마다 새로 훑는다
+            if only is not None:
+                repos = [r for r in repos if r in only]
+            progress(("total", len(repos)))
+            for repo in repos:
+                if stop.is_set():
+                    break
+                progress(("start", repo))
+                progress(("result", S.sync_repo(repo, message)))
+
+        run_async(work, lambda _r: self._done(), lambda msg: self._done(msg), self._progress)
+
+    def _set_running(self, running: bool) -> None:
+        self._running = running
+        self.start_btn.setEnabled(not running)
+        self.stop_btn.setEnabled(running)
+        self.message.setEnabled(not running)
+        self._sync_buttons()
+
+    def _request_stop(self) -> None:
+        self._stop.set()
+        self.stop_btn.setEnabled(False)
+        self.summary.setText("지금 하던 저장소까지만 마치고 멈춥니다…")
+
+    def _progress(self, event) -> None:
+        kind, value = event
+        if kind == "total":
+            self.progress.setRange(0, max(value, 1))
+            self.progress.setValue(0 if value else 1)
+        elif kind == "start":
+            item = QTreeWidgetItem([str(value.relative_to(self.home)), "진행 중…", ""])
+            item.setData(0, _DATA, value)
+            item.setForeground(1, QBrush(BLUE))
+            self._rows[value] = item
+            self.tree.addTopLevelItem(item)
+            self.tree.scrollToItem(item)
+        else:
+            self._set_result(value)
+            self.progress.setValue(len(self._results))
+
+    def _set_result(self, result: S.SyncResult) -> None:
+        self._results[result.path] = result
+        item = self._rows[result.path]
+        item.setText(1, result.outcome.value)
+        item.setText(2, result.detail)
+        item.setToolTip(2, result.detail)
+        item.setForeground(1, QBrush(_OUTCOME_COLOR[result.outcome]))
+        self._summarize()
+
+    def _summarize(self, prefix: str = "") -> None:
+        counts = {o: sum(r.outcome is o for r in self._results.values()) for o in Outcome}
+        self.summary.setText(prefix + " · ".join(f"{o.value} {counts[o]}" for o in Outcome))
+
+    def _done(self, error: str | None = None) -> None:
+        self._set_running(False)
+        if error:
+            warn(self, "일괄 동기화", error)
+        stopped = self._stop.is_set()
+        self._summarize(("중지함 — " if stopped else "끝 — ") + f"저장소 {len(self._results)}개: ")
+
+    def _selected_conflict(self) -> Path | None:
+        item = self.tree.currentItem()
+        repo = item.data(0, _DATA) if item else None
+        result = self._results.get(repo)
+        return repo if result and result.outcome is Outcome.CONFLICT else None
+
+    def _sync_buttons(self) -> None:
+        self.resolve_btn.setEnabled(not self._running and self._selected_conflict() is not None)
+
+    def _resolve(self) -> None:
+        repo = self._selected_conflict()
+        if repo is None or self._running:
+            return
+        dialog = ConflictDialog(self, repo, self.message.text().strip(), push=True)
+        dialog.exec()
+        if dialog.aborted:
+            self._set_result(S.SyncResult(repo, Outcome.SKIPPED, "충돌 해결을 취소하고 pull 전 상태로 되돌림"))
+        elif dialog.result:
+            self._set_result(dialog.result)
+        self._sync_buttons()
+
+    def closeEvent(self, event) -> None:
+        if self._running:
+            warn(self, "일괄 동기화", "동기화가 진행 중입니다. 「중지」를 누르고 끝난 뒤 닫으세요.")
+            event.ignore()
+        else:
+            super().closeEvent(event)
+
+    def reject(self) -> None:  # Esc 로도 진행 중에는 닫지 않는다
+        if not self._running:
+            super().reject()
+
+
+class CreateDialog(QDialog):
+    """홈 폴더에 새 저장소를 만들고, 원하면 GitHub 저장소도 만든다."""
+
+    def __init__(self, parent, home: Path, gh_state: tuple[bool, str] | None):
+        super().__init__(parent)
+        self.home = home
+        self.created: Path | None = None
+        self.setWindowTitle("새 저장소")
+        self.setMinimumWidth(520)
+
+        self.name = QLineEdit(placeholderText="폴더 이름")
+        self.description = QLineEdit(placeholderText="README 와 GitHub 저장소 설명에 들어갑니다 (비워도 됨)")
+        self.readme = QCheckBox("README.md 만들기")
+        self.gitignore = QCheckBox(".gitignore 만들기")
+        self.readme.setChecked(True)
+        self.gitignore.setChecked(True)
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.addRow("이름", self.name)
+        form.addRow("설명", self.description)
+        form.addRow("", self.readme)
+        form.addRow("", self.gitignore)
+
+        self.github = QGroupBox("GitHub 저장소도 함께 만들기")
+        self.github.setCheckable(True)
+        self.github.setChecked(False)
+        self.gh_name = QLineEdit(placeholderText="비우면 폴더 이름과 같게 만듭니다")
+        self.private = QRadioButton("비공개")
+        self.public = QRadioButton("공개")
+        self.private.setChecked(True)
+        visibility = QHBoxLayout()
+        visibility.addWidget(self.private)
+        visibility.addWidget(self.public)
+        visibility.addStretch()
+        gh_form = QFormLayout(self.github)
+        gh_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        gh_form.addRow("GitHub 이름", self.gh_name)
+        gh_form.addRow("공개 범위", visibility)
+        gh_form.addRow("", QLabel("만든 뒤 origin 으로 연결하고 첫 push 까지 합니다."))
+        self.notice = QLabel()
+        self.notice.setWordWrap(True)
+        ok, why = gh_state or (False, "gh CLI 상태를 확인하는 중입니다. 잠시 뒤 다시 열어 주세요.")
+        self.github.setEnabled(ok)
+        self.notice.setText(why)
+        self.notice.setVisible(not ok)
+
+        self.status = QLabel(f"만들 위치: {home}")
+        self.create_btn = QPushButton("만들기")
+        self.create_btn.setDefault(True)
+        self.create_btn.clicked.connect(self._create)
+        cancel_btn = QPushButton("닫기")
+        cancel_btn.clicked.connect(self.reject)
+        bottom = QHBoxLayout()
+        bottom.addWidget(self.status, 1)
+        bottom.addWidget(cancel_btn)
+        bottom.addWidget(self.create_btn)
+
+        lay = QVBoxLayout(self)
+        lay.addLayout(form)
+        lay.addWidget(self.github)
+        lay.addWidget(self.notice)
+        lay.addLayout(bottom)
+
+    def _create(self) -> None:
+        home, name = self.home, self.name.text()
+        readme, gitignore = self.readme.isChecked(), self.gitignore.isChecked()
+        description = self.description.text()
+        on_github = self.github.isEnabled() and self.github.isChecked()
+        gh_name, private = self.gh_name.text().strip() or name.strip(), self.private.isChecked()
+
+        def work():
+            path, committed = C.create_local(home, name, readme, gitignore, description)
+            if not on_github:
+                return path, "", ""
+            try:
+                return path, GH.create_remote(path, gh_name, description, private, push=committed), ""
+            except GH.GitHubError as e:
+                return path, "", str(e)
+
+        self.create_btn.setEnabled(False)
+        self.status.setText("만드는 중…")
+        run_async(work, self._created, self._failed)
+
+    def _created(self, value) -> None:
+        path, url, gh_error = value
+        self.created = path
+        if gh_error:
+            warn(self, "새 저장소", f"폴더와 git 저장소는 만들었지만 GitHub 저장소를 만들지 못했습니다.\n\n{gh_error}")
+        elif url:
+            QMessageBox.information(self, "새 저장소", f"저장소를 만들고 GitHub 에 올렸습니다.\n{url}")
+        self.accept()
+
+    def _failed(self, message: str) -> None:
+        self.create_btn.setEnabled(True)
+        self.status.setText(f"만들 위치: {self.home}")
+        warn(self, "새 저장소", message)
