@@ -313,6 +313,30 @@ def test_repo_ssh_key_from_context_menu(window, world, tmp_path):
     assert st.ssh_key is None and [b[0] for b in status_badges(st)] == ["최신"]
 
 
+def test_file_history_open_version_and_restore_file(window, world):
+    commit(world.mine, "app.py", "def old():\n    return 1  # 한글 😀 주석\n", "파이썬 추가")
+    commit(world.mine, "app.py", "def new():\n    return 2\n", "파이썬 수정")
+    window.explorer.tree.setCurrentItem(top(window))
+    tab = window.panel.file
+    window.panel.show_file(world.mine / "app.py", switch=True)
+    assert tab.versions.topLevelItemCount() == 2
+    tab.versions.setCurrentItem(tab.versions.topLevelItem(1))  # 파이썬 추가
+    tab.versions.itemDoubleClicked.emit(tab.versions.topLevelItem(1), 0)
+    viewer = tab.findChild(type(tab.open_version()))
+    assert viewer.view.toPlainText().startswith("def old():") and "파이썬 추가" in viewer.windowTitle() + viewer.findChild(type(tab.path_label)).text()
+    # 소스에 색이 입혀졌다: 첫 줄의 def 와 함수 이름의 색이 다르다
+    formats = viewer.view.document().firstBlock().layout().formats()
+    assert len({f.format.foreground().color().name() for f in formats}) >= 2
+    spans = viewer.view._hl._spans[1]  # 이모지(UTF-16 두 칸) 뒤의 주석도 줄 끝에서 정확히 끝난다
+    assert spans[-1][0] + spans[-1][1] == viewer.view.document().findBlockByNumber(1).length() - 1
+    for w in tab.findChildren(type(viewer)):
+        w.close()
+    tab.restore_version()
+    assert (world.mine / "app.py").read_text(encoding="utf-8").startswith("def old():")
+    assert g(world.mine, "log", "-1", "--format=%s") == "파이썬 수정"  # 커밋은 만들지 않는다
+    assert window.explorer.statuses[world.mine].change_count == 1
+
+
 def test_clone_dialog(window, world, monkeypatch):
     repos = [GH.RemoteRepo("me/remote", str(world.remote), "설명", False),
              GH.RemoteRepo("me/other", "git@github.com:me/other.git", "", True)]

@@ -4,9 +4,13 @@ import re
 import sys
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_submodules
+
 version = re.search(r'__version__ = "(.+?)"', Path("repo_sync/__init__.py").read_text()).group(1)
 
-a = Analysis(["run.py"], pathex=["."], excludes=["tkinter", "pytest"])
+# Pygments 는 파일 종류별 분석기와 색 구성을 이름으로 찾아 불러오므로, 자동 분석에 잡히지 않는다.
+a = Analysis(["run.py"], pathex=["."], excludes=["tkinter", "pytest"],
+             hiddenimports=collect_submodules("pygments.lexers") + collect_submodules("pygments.styles"))
 pyz = PYZ(a.pure)
 
 if sys.platform == "darwin":

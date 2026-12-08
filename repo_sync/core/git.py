@@ -403,6 +403,24 @@ def reset_to(repo: Path | str, sha: str) -> None:
     git(repo, "reset", "--hard", "-q", sha)
 
 
+def restore_file(repo: Path | str, sha: str, path: str, target: str | None = None) -> None:
+    """파일 하나만 그 커밋 시점의 내용으로 되돌린다. 작업 폴더의 파일만 바꾸고 커밋하지는 않는다.
+
+    path 는 그 커밋 시점의 경로, target 은 지금의 경로다(이름이 바뀐 파일은 둘이 다르다).
+    """
+    target = target or path
+    # --filters: 지금 경로의 줄바꿈 변환·필터 설정을 거친, 작업 폴더에 놓일 모양 그대로 받는다
+    r = git_run(repo, "cat-file", "--filters", f"--path={target}", f"{sha}:{path}")
+    if not r.ok:
+        raise GitError("그 커밋에는 이 파일이 없어(삭제된 시점) 되돌릴 내용이 없습니다.")
+    dest = Path(repo) / target
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(r.out)
+    except OSError as e:
+        raise GitError(str(e)) from e
+
+
 # ---------------------------------------------------------------- 변경 파일
 
 def is_binary(data: bytes) -> bool:

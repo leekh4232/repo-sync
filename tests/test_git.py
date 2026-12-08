@@ -1,5 +1,6 @@
 import subprocess
 
+import pytest
 from conftest import commit, g, remote_change, write
 
 from repo_sync.core import git as G
@@ -190,3 +191,20 @@ def test_revert_refuses_dirty_or_in_progress(world):
         with pytest.raises(G.GitError, match="커밋하지 않은 변경"):
             fn(world.mine, first)
     assert (world.mine / "wip.txt").exists() and g(world.mine, "log", "-1", "--format=%s") == "수정"
+
+
+def test_restore_single_file_to_old_version(world):
+    commit(world.mine, "a.txt", "two\n", "second")
+    commit(world.mine, "b.txt", "keep\n", "other file")
+    g(world.mine, "mv", "a.txt", "renamed.txt")
+    g(world.mine, "commit", "-q", "-m", "rename")
+    first = G.file_log(world.mine, "renamed.txt")[-1]
+    assert first.subject == "first" and first.path == "a.txt"
+    head = g(world.mine, "rev-parse", "HEAD")
+    G.restore_file(world.mine, first.sha, first.path, "renamed.txt")
+    # 그 파일만, 지금 이름 그대로, 커밋 없이 바뀐다
+    assert (world.mine / "renamed.txt").read_text() == "one\n" and not (world.mine / "a.txt").exists()
+    assert (world.mine / "b.txt").read_text() == "keep\n" and g(world.mine, "rev-parse", "HEAD") == head
+    assert [c.path for c in G.get_status(world.mine).unstaged] == ["renamed.txt"]
+    with pytest.raises(G.GitError, match="없어"):
+        G.restore_file(world.mine, first.sha, "renamed.txt")

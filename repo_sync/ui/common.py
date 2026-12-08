@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QObject, QRectF, QRunnable, Qt, QThreadPool, Signal, Slot
-from PySide6.QtGui import (QColor, QFont, QFontDatabase, QFontMetrics, QPainter, QSyntaxHighlighter,
-                           QTextCharFormat)
+from PySide6.QtGui import (QColor, QFont, QFontDatabase, QFontMetrics, QGuiApplication, QPainter,
+                           QSyntaxHighlighter, QTextCharFormat)
 from PySide6.QtWidgets import (QLabel, QMessageBox, QPlainTextEdit, QPushButton, QStyle,
                                QStyledItemDelegate, QStyleOptionViewItem)
+from pygments.lexers import get_lexer_for_filename
+from pygments.styles import get_style_by_name
+from pygments.util import ClassNotFound
 
 # 밝은·어두운 바탕 어디에서나 읽히는 중간 밝기의 색
 GREEN = QColor("#34b36a")
@@ -168,6 +171,53 @@ class _DiffHighlighter(QSyntaxHighlighter):
             self.setFormat(0, len(text), fmt)
 
 
+_HIGHLIGHT_LIMIT = 500_000  # 이보다 긴 글은 분석이 오래 걸려 색을 입히지 않는다
+
+
+class _CodeHighlighter(QSyntaxHighlighter):
+    """파일 종류에 맞는 소스 색 입히기(Pygments). 읽기 전용 글이라 처음에 한 번만 분석한다."""
+
+    def __init__(self, document, text: str, filename: str):
+        super().__init__(document)
+        self._spans: dict[int, list[tuple[int, int, QTextCharFormat]]] = {}
+        try:
+            lexer = get_lexer_for_filename(filename, text, stripnl=False, ensurenl=False)
+        except ClassNotFound:
+            return  # 모르는 종류의 파일은 색 없이 보여 준다
+        dark = QGuiApplication.styleHints().colorScheme() != Qt.ColorScheme.Light
+        style = get_style_by_name("github-dark" if dark else "default")
+        formats: dict = {}
+        line = col = 0
+        for ttype, value in lexer.get_tokens(text):
+            if ttype not in formats:
+                formats[ttype] = self._format(style.style_for_token(ttype))
+            fmt = formats[ttype]
+            for i, part in enumerate(value.split("\n")):
+                if i:
+                    line, col = line + 1, 0
+                # Qt 는 글자 위치를 UTF-16 단위로 센다
+                n = len(part) if part.isascii() else len(part.encode("utf-16-le")) // 2
+                if n and fmt is not None:
+                    self._spans.setdefault(line, []).append((col, n, fmt))
+                col += n
+
+    @staticmethod
+    def _format(spec: dict) -> QTextCharFormat | None:
+        if not (spec["color"] or spec["bold"] or spec["italic"]):
+            return None
+        fmt = QTextCharFormat()
+        if spec["color"]:
+            fmt.setForeground(QColor(f"#{spec['color']}"))
+        if spec["bold"]:
+            fmt.setFontWeight(QFont.Weight.Bold)
+        fmt.setFontItalic(bool(spec["italic"]))
+        return fmt
+
+    def highlightBlock(self, _text: str) -> None:
+        for start, length, fmt in self._spans.get(self.currentBlock().blockNumber(), ()):
+            self.setFormat(start, length, fmt)
+
+
 class TextView(QPlainTextEdit):
     """고정폭 글꼴의 글 보기."""
 
@@ -178,3 +228,11 @@ class TextView(QPlainTextEdit):
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         if diff:
             self._hl = _DiffHighlighter(self.document())
+
+    def set_code(self, text: str, filename: str) -> None:
+        """소스 파일 내용을 파일 이름에 맞는 색으로 보여 준다."""
+        text = text.replace("\r\n", "\n").replace("\r", "\n")  # 분석한 줄 번호와 화면의 줄이 어긋나지 않게
+        self.setPlainText(text)
+        if len(text) <= _HIGHLIGHT_LIMIT:
+            self._hl = _CodeHighlighter(self.document(), text, filename)
+            self._hl.rehighlight()

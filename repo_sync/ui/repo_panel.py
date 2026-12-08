@@ -5,8 +5,8 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QHBoxLayout, QInputDialog, QLabel,
-                               QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSplitter,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel,
+                               QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QSplitter,
                                QStackedWidget, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
                                QWidget)
 
@@ -453,13 +453,38 @@ class PagesTab(QWidget):
         run_async(job, lambda info: self._show(slug, info), lambda msg: self._failed(slug, msg))
 
 
+class FileVersionWindow(QDialog):
+    """어느 한 시점의 파일 내용을 소스 색을 입혀 보여 주는 창."""
+
+    def __init__(self, parent, repo: Path, v: G.FileVersion):
+        super().__init__(parent)
+        self.setWindowTitle(f"{v.path} — {v.short} ({v.date})")
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.resize(940, 720)
+        info = label(f"{v.date} · {v.author} · {v.short} — {v.subject}", "muted")
+        info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.view = TextView()
+        self.view.set_code(G.file_at(repo, v.sha, v.path), v.path)
+        foot = QHBoxLayout()
+        foot.addStretch()
+        foot.addWidget(button("닫기", self.close))
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.addWidget(info)
+        lay.addWidget(self.view)
+        lay.addLayout(foot)
+
+
 class FileTab(QWidget):
     """왼쪽에서 고른 파일이 바뀌어 온 이력."""
+
+    changed = Signal()
 
     def __init__(self):
         super().__init__()
         self.repo: Path | None = None
         self.file: Path | None = None
+        self.rel: str | None = None  # 저장소 안에서의 지금 경로
         self.path_label = label("왼쪽에서 파일을 고르면 그 파일이 바뀐 이력이 보입니다.", "muted")
         self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.versions = QTreeWidget()
@@ -469,6 +494,9 @@ class FileTab(QWidget):
         for col, width in enumerate([360, 90, 150]):
             self.versions.setColumnWidth(col, width)
         self.versions.currentItemChanged.connect(lambda *_: self._show())
+        self.versions.itemDoubleClicked.connect(lambda *_: self.open_version())
+        self.versions.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.versions.customContextMenuRequested.connect(self._context_menu)
         self.whole = QCheckBox("그 시점의 파일 전체 보기")
         self.whole.toggled.connect(lambda _on: self._show())
         self.view = TextView(diff=True)
@@ -502,7 +530,7 @@ class FileTab(QWidget):
         if self.repo is None or self.repo not in self.file.parents:
             self.path_label.setText(f"{self.file} — 고른 저장소 안의 파일이 아닙니다.")
             return
-        rel = self.file.relative_to(self.repo).as_posix()
+        rel = self.rel = self.file.relative_to(self.repo).as_posix()
         found = G.file_log(self.repo, rel)
         for v in found:
             item = QTreeWidgetItem([v.subject, v.author, v.date, v.short])
@@ -525,6 +553,51 @@ class FileTab(QWidget):
         except G.GitError as e:
             text = str(e)
         self.view.setPlainText(text)
+
+    def _version(self) -> G.FileVersion | None:
+        item = self.versions.currentItem()
+        return item.data(0, _DATA) if item and self.repo else None
+
+    def _context_menu(self, pos) -> None:
+        if self.versions.itemAt(pos) is None:
+            return
+        menu = QMenu(self)
+        menu.addAction("이 시점의 파일 열람").triggered.connect(lambda _checked=False: self.open_version())
+        menu.addAction("이 파일만 이 버전으로 되돌리기…").triggered.connect(
+            lambda _checked=False: self._ask_restore())
+        menu.exec(self.versions.viewport().mapToGlobal(pos))
+
+    def open_version(self) -> FileVersionWindow | None:
+        """고른 시점의 파일 내용을 새 창으로 연다."""
+        v = self._version()
+        if v is None:
+            return None
+        window = FileVersionWindow(self, self.repo, v)
+        window.show()
+        return window
+
+    def _ask_restore(self) -> None:
+        v = self._version()
+        if v is None:
+            return
+        answer = QMessageBox.question(
+            self, "파일 되돌리기",
+            f"{self.rel} 파일만 {v.date} 「{v.subject}」 시점의 내용으로 바꿉니다.\n\n"
+            "커밋은 하지 않습니다. 「변경 사항」 탭에서 확인한 뒤 커밋하세요.\n"
+            "이 파일에 커밋하지 않은 변경이 있으면 사라집니다.")
+        if answer == QMessageBox.StandardButton.Yes:
+            self.restore_version()
+
+    def restore_version(self) -> None:
+        v = self._version()
+        if v is None:
+            return
+        try:
+            G.restore_file(self.repo, v.sha, v.path, self.rel)
+        except G.GitError as e:
+            warn(self, "파일 되돌리기", str(e))
+            return
+        self.changed.emit()
 
 
 class RepoPanel(QWidget):
@@ -580,6 +653,7 @@ class RepoPanel(QWidget):
         self.changes.pushRequested.connect(lambda: self._network("push 하는 중…", S.push_repo))
         self.branches.changed.connect(self.reload)
         self.history.changed.connect(self.reload)
+        self.file.changed.connect(self.reload)
 
         body = QWidget()
         bl = QVBoxLayout(body)
