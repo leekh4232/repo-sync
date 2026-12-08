@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QBrush
-from PySide6.QtWidgets import (QCheckBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QProgressBar,
                                QPushButton, QRadioButton, QSplitter, QTreeWidget, QTreeWidgetItem,
                                QVBoxLayout, QWidget)
@@ -193,7 +193,7 @@ class ConflictDialog(QDialog):
 
 
 class SyncDialog(QDialog):
-    """일괄 동기화: 실행할 때마다 홈 폴더를 다시 훑어 pull → 커밋 → push."""
+    """일괄 작업: 실행할 때마다 홈 폴더를 다시 훑어 고른 작업(동기화·pull·커밋·push)을 한다."""
 
     def __init__(self, parent, home: Path, checked: list[Path]):
         super().__init__(parent)
@@ -202,20 +202,26 @@ class SyncDialog(QDialog):
         self._rows: dict[Path, QTreeWidgetItem] = {}
         self._results: dict[Path, S.SyncResult] = {}
         self._running = False
-        self.setWindowTitle("일괄 동기화")
+        self.setWindowTitle("일괄 작업")
         self.resize(900, 600)
+        self._action = "sync"
 
+        self.action = QComboBox()
+        for key, (text, _needs_message) in S.ACTIONS.items():
+            self.action.addItem(text, key)
+        self.action.currentIndexChanged.connect(self._action_changed)
         self.message = QLineEdit(S.default_commit_message())
         self.all_radio = QRadioButton("모든 저장소")
         self.checked_radio = QRadioButton(f"체크한 저장소 ({len(checked)}개)")
         self.checked_radio.setEnabled(bool(checked))
         (self.checked_radio if checked else self.all_radio).setChecked(True)
-        self.start_btn = button("동기화 시작", self._start, "primary")
+        self.start_btn = button("시작", self._start, "primary")
         self.stop_btn = button("중지", self._request_stop)
         self.stop_btn.setEnabled(False)
 
         form = QFormLayout()
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.addRow("작업", self.action)
         form.addRow("커밋 메시지", self.message)
         target = QHBoxLayout()
         target.addWidget(self.all_radio)
@@ -228,7 +234,7 @@ class SyncDialog(QDialog):
         self.progress = QProgressBar()
         self.progress.setValue(0)
         self.progress.setTextVisible(False)
-        self.summary = label("저장소마다 pull → 커밋 → push 순서로 진행합니다. 충돌은 자동으로 풀지 않고 멈춥니다.", "muted")
+        self.summary = label(self._HINTS["sync"], "muted")
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(["저장소", "결과", "내용"])
         self.tree.setRootIsDecorated(False)
@@ -254,10 +260,24 @@ class SyncDialog(QDialog):
         lay.addWidget(self.tree, 1)
         lay.addLayout(bottom)
 
+    _HINTS = {
+        "sync": "저장소마다 pull → 커밋 → push 순서로 진행합니다. 충돌은 자동으로 풀지 않고 멈춥니다.",
+        "pull": "원격 변경만 받습니다. 커밋하지 않은 변경은 건드리지 않고, 충돌은 자동으로 풀지 않고 멈춥니다.",
+        "commit": "저장소마다 변경을 모두 커밋합니다. pull 과 push 는 하지 않습니다.",
+        "push": "이미 만든 커밋만 올립니다. 커밋하지 않은 변경은 건드리지 않습니다.",
+        "commit_push": "저장소마다 변경을 모두 커밋한 뒤 push 합니다. pull 은 하지 않습니다.",
+    }
+
+    def _action_changed(self) -> None:
+        key = self.action.currentData()
+        self.message.setEnabled(S.ACTIONS[key][1])
+        self.summary.setText(self._HINTS[key])
+
     def _start(self) -> None:
+        action = self._action = self.action.currentData()
         message = self.message.text().strip()
-        if not message:
-            warn(self, "일괄 동기화", "커밋 메시지를 입력하세요.")
+        if S.ACTIONS[action][1] and not message:
+            warn(self, "일괄 작업", "커밋 메시지를 입력하세요.")
             return
         home = self.home
         only = set(self.checked) if self.checked_radio.isChecked() else None
@@ -278,7 +298,7 @@ class SyncDialog(QDialog):
                 if stop.is_set():
                     break
                 progress(("start", repo))
-                progress(("result", S.sync_repo(repo, message)))
+                progress(("result", S.run_action(repo, action, message)))
 
         run_async(work, lambda _r: self._done(), lambda msg: self._done(msg), self._progress)
 
@@ -286,7 +306,8 @@ class SyncDialog(QDialog):
         self._running = running
         self.start_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
-        self.message.setEnabled(not running)
+        self.action.setEnabled(not running)
+        self.message.setEnabled(not running and S.ACTIONS[self.action.currentData()][1])
         self._sync_buttons()
 
     def _request_stop(self) -> None:
@@ -326,7 +347,7 @@ class SyncDialog(QDialog):
     def _done(self, error: str | None = None) -> None:
         self._set_running(False)
         if error:
-            warn(self, "일괄 동기화", error)
+            warn(self, "일괄 작업", error)
         stopped = self._stop.is_set()
         self._summarize(("중지함 — " if stopped else "끝 — ") + f"저장소 {len(self._results)}개: ")
 
@@ -343,7 +364,9 @@ class SyncDialog(QDialog):
         repo = self._selected_conflict()
         if repo is None or self._running:
             return
-        dialog = ConflictDialog(self, repo, self.message.text().strip(), push=True)
+        # pull 만 한 경우에는 병합까지만 마무리하고, 동기화였으면 커밋·push 까지 잇는다
+        full = self._action == "sync"
+        dialog = ConflictDialog(self, repo, self.message.text().strip() if full else None, push=full)
         dialog.exec()
         if dialog.aborted:
             self._set_result(S.SyncResult(repo, Outcome.SKIPPED, "충돌 해결을 취소하고 pull 전 상태로 되돌림"))
@@ -353,7 +376,7 @@ class SyncDialog(QDialog):
 
     def closeEvent(self, event) -> None:
         if self._running:
-            warn(self, "일괄 동기화", "동기화가 진행 중입니다. 「중지」를 누르고 끝난 뒤 닫으세요.")
+            warn(self, "일괄 작업", "작업이 진행 중입니다. 「중지」를 누르고 끝난 뒤 닫으세요.")
             event.ignore()
         else:
             super().closeEvent(event)

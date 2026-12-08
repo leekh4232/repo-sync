@@ -245,3 +245,61 @@ def test_stale_submodule_pointer_is_not_committed(world):
     assert S.sync_repo(world.mine, MSG).outcome is Outcome.SUCCESS
     assert g(world.mine, "rev-parse", "HEAD:lib") == recorded
     assert g(world.mine, "show", "HEAD:a.txt") == "edit"
+
+
+def test_action_commit_only(world):
+    remote_change(world, "r.txt", "r\n")
+    write(world.mine, "local.txt", "l\n")
+    r = S.run_action(world.mine, "commit", MSG)
+    assert r.outcome is Outcome.SUCCESS and r.steps == ["커밋"]
+    assert subjects(world.mine)[0] == MSG and not (world.mine / "r.txt").exists()  # pull 안 함
+    assert subjects(world.remote, "main")[0] == "remote change"  # push 안 함
+    assert S.run_action(world.mine, "commit", MSG).detail == "변경 없음"
+
+
+def test_action_commit_works_without_upstream_but_not_detached(world):
+    g(world.mine, "switch", "-q", "-c", "feature")
+    write(world.mine, "x.txt", "x\n")
+    assert S.run_action(world.mine, "commit", MSG).steps == ["커밋"]
+    assert S.run_action(world.mine, "commit_push", MSG).detail == "추적 브랜치 없음"
+    assert S.run_action(world.mine, "push", MSG).detail == "추적 브랜치 없음"
+    g(world.mine, "switch", "-q", "--detach")
+    assert S.run_action(world.mine, "commit", MSG).detail == "분리된 HEAD"
+
+
+def test_action_commit_skips_secret(world):
+    write(world.mine, ".env", "K=1\n")
+    for action in ("commit", "commit_push"):
+        assert S.run_action(world.mine, action, MSG).outcome is Outcome.SKIPPED
+    assert subjects(world.mine) == ["first"]
+
+
+def test_action_push_only_leaves_uncommitted(world):
+    commit(world.mine, "b.txt", "b\n", "mine")
+    write(world.mine, "wip.txt", "w\n")
+    r = S.run_action(world.mine, "push", MSG)
+    assert r.outcome is Outcome.SUCCESS and r.steps == ["push"]
+    assert subjects(world.remote, "main")[0] == "mine"
+    assert G.get_status(world.mine).untracked == ["wip.txt"]
+    assert S.run_action(world.mine, "push", MSG).detail == "올릴 커밋 없음"
+
+
+def test_action_commit_push(world):
+    write(world.mine, "a.txt", "edit\n")
+    r = S.run_action(world.mine, "commit_push", MSG)
+    assert r.steps == ["커밋", "push"] and subjects(world.remote, "main")[0] == MSG
+
+
+def test_action_commit_push_fails_when_remote_is_ahead(world):
+    remote_change(world, "r.txt", "r\n")
+    write(world.mine, "a.txt", "edit\n")
+    r = S.run_action(world.mine, "commit_push", MSG)
+    assert r.outcome is Outcome.FAILED and r.detail.startswith("push 실패") and r.steps == ["커밋"]
+
+
+def test_action_pull_only(world):
+    remote_change(world, "r.txt", "r\n")
+    write(world.mine, "local.txt", "l\n")
+    r = S.run_action(world.mine, "pull", MSG)
+    assert r.outcome is Outcome.SUCCESS and (world.mine / "r.txt").exists()
+    assert G.get_status(world.mine).untracked == ["local.txt"]

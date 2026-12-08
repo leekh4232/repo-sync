@@ -31,6 +31,7 @@ def _file_item(change: G.FileChange) -> QListWidgetItem:
 
 class ChangesTab(QWidget):
     changed = Signal()
+    pushRequested = Signal()
 
     def __init__(self):
         super().__init__()
@@ -70,10 +71,12 @@ class ChangesTab(QWidget):
 
         self.message = QLineEdit(placeholderText="커밋 메시지")
         self.message.returnPressed.connect(self._commit)
-        commit_btn = button("커밋", self._commit, "primary")
+        commit_btn = button("커밋", self._commit)
+        commit_push_btn = button("커밋 + Push", lambda: self._commit(push=True), "primary")
         row = QHBoxLayout()
         row.addWidget(self.message)
         row.addWidget(commit_btn)
+        row.addWidget(commit_push_btn)
 
         lay = QVBoxLayout(self)
         lay.addWidget(split)
@@ -127,7 +130,7 @@ class ChangesTab(QWidget):
     def _unstage(self, everything: bool) -> None:
         self._run(G.unstage, self._paths(self.staged, everything))
 
-    def _commit(self) -> None:
+    def _commit(self, push: bool = False) -> None:
         if self.staged.count() == 0:
             warn(self, "커밋", "스테이지된 파일이 없습니다. 커밋할 파일을 먼저 스테이지하세요.")
             return
@@ -136,7 +139,10 @@ class ChangesTab(QWidget):
             self.message.clear()
         except G.GitError as e:
             warn(self, "커밋 실패", str(e))
+            push = False
         self.changed.emit()
+        if push:
+            self.pushRequested.emit()
 
 
 class HistoryTab(QWidget):
@@ -484,6 +490,7 @@ class RepoPanel(QWidget):
             self.tabs.addTab(tab, text)
         self.tabs.currentChanged.connect(lambda _i: self._load_tab())
         self.changes.changed.connect(self.reload)
+        self.changes.pushRequested.connect(lambda: self._network("push 하는 중…", S.push_repo))
         self.branches.changed.connect(self.reload)
 
         body = QWidget()

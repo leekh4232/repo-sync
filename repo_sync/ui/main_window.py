@@ -40,7 +40,7 @@ class MainWindow(QMainWindow):
             ("원격 확인", "모든 저장소를 fetch 해 앞섬·뒤처짐을 새로 계산", lambda: self.refresh(fetch=True), ""),
             ("새로 고침", "홈 폴더를 다시 훑어 상태를 읽음", self.refresh, ""),
             ("＋  새 저장소", "홈 폴더에 새 저장소 만들기", self.open_create, ""),
-            ("⟳  일괄 동기화", "모든(또는 체크한) 저장소를 pull → 커밋 → push", self.open_sync, "primary"),
+            ("⟳  일괄 작업", "모든(또는 체크한) 저장소를 동기화·pull·커밋·push", self.open_sync, "primary"),
         ):
             b = button(text, lambda _checked=False, s=slot: s(), kind)
             b.setToolTip(tip)

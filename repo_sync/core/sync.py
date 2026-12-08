@@ -250,6 +250,73 @@ def push_repo(repo: Path | str) -> SyncResult:
     return SyncResult(repo, Outcome.SUCCESS, "push 완료", ["push"])
 
 
+def commit_repo(repo: Path | str, message: str, push: bool = False) -> SyncResult:
+    """변경을 모두 커밋한다. push 가 참이면 이어서 push 한다. pull 은 하지 않는다."""
+    repo = Path(repo)
+    steps: list[str] = []
+    try:
+        st = get_status(repo)
+        if st.error:
+            return SyncResult(repo, Outcome.FAILED, st.error)
+        reason = skip_reason(st)
+        # 커밋만 할 때는 추적 브랜치가 없어도 된다
+        if reason and (push or st.in_progress or st.branch is None):
+            return SyncResult(repo, Outcome.SKIPPED, reason)
+        secrets = secret_candidates(st.untracked)
+        if secrets:
+            return SyncResult(repo, Outcome.SKIPPED,
+                              "비밀 파일로 보이는 새 파일이 있어 자동 커밋하지 않음: " + ", ".join(secrets))
+        if push:
+            return _commit_and_push(repo, message, steps)
+        if commit_all(repo, message):
+            steps.append("커밋")
+        return SyncResult(repo, Outcome.SUCCESS, " → ".join(steps) or "변경 없음", steps)
+    except GitError as e:
+        return SyncResult(repo, Outcome.FAILED, str(e), steps)
+
+
+def push_only(repo: Path | str) -> SyncResult:
+    """이미 만든 커밋만 push 한다. 일괄 작업용이라 추적 브랜치가 없는 저장소는 건너뛴다."""
+    repo = Path(repo)
+    try:
+        st = get_status(repo)
+        if st.error:
+            return SyncResult(repo, Outcome.FAILED, st.error)
+        reason = skip_reason(st)
+        if reason:
+            return SyncResult(repo, Outcome.SKIPPED, reason)
+        result = _commit_and_push(repo, None, [])
+        if result.outcome is Outcome.SUCCESS and not result.steps:
+            result.detail = "올릴 커밋 없음"
+        return result
+    except GitError as e:
+        return SyncResult(repo, Outcome.FAILED, str(e))
+
+
+# 일괄 작업의 종류: (이름, 커밋 메시지가 필요한지)
+ACTIONS = {
+    "sync": ("동기화 (pull → 커밋 → push)", True),
+    "pull": ("Pull 만", False),
+    "commit": ("커밋만", True),
+    "push": ("Push 만", False),
+    "commit_push": ("커밋 + Push", True),
+}
+
+
+def run_action(repo: Path | str, action: str, message: str) -> SyncResult:
+    if action == "sync":
+        return sync_repo(repo, message)
+    if action == "pull":
+        return pull_repo(repo)
+    if action == "commit":
+        return commit_repo(repo, message)
+    if action == "push":
+        return push_only(repo)
+    if action == "commit_push":
+        return commit_repo(repo, message, push=True)
+    raise ValueError(action)
+
+
 def fetch_repo(repo: Path | str) -> None:
     git_run(repo, "fetch", "-q", timeout=NET_TIMEOUT)
 

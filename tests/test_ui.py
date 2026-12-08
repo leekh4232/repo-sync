@@ -147,8 +147,9 @@ def test_pages_tab_reads_and_applies(window, world, monkeypatch):
     assert "https://me.github.io/site/" in pages.url_label.text()
 
 
-def run_sync(window, world):
+def run_sync(window, world, action="sync"):
     dialog = dialogs.SyncDialog(window, world.home, [])
+    dialog.action.setCurrentIndex(dialog.action.findData(action))
     dialog.message.setText("sync from ui")
     dialog._start()
     wait(lambda: not dialog._running)
@@ -208,3 +209,28 @@ def test_create_dialog_makes_local_repo(window, world):
     assert (world.home / "새 프로젝트" / "README.md").exists()
     window.refresh()
     wait(lambda: len(window.explorer.statuses) == 2)
+
+
+def test_batch_actions_in_dialog(window, world):
+    write(world.mine, "a.txt", "edit\n")
+    d = run_sync(window, world, "commit")
+    assert (d.tree.topLevelItem(0).text(1), d.tree.topLevelItem(0).text(2)) == ("성공", "커밋")
+    assert g(world.remote, "log", "-1", "--format=%s", "main") == "first"
+    d = run_sync(window, world, "push")
+    assert d.tree.topLevelItem(0).text(2) == "push"
+    assert g(world.remote, "log", "-1", "--format=%s", "main") == "sync from ui"
+    # 커밋 메시지가 필요 없는 작업에서는 입력 칸이 꺼진다
+    assert not d.message.isEnabled()
+    d.action.setCurrentIndex(d.action.findData("commit_push"))
+    assert d.message.isEnabled()
+
+
+def test_commit_and_push_button(window, world):
+    write(world.mine, "a.txt", "edit\n")
+    window.explorer.tree.setCurrentItem(top(window))
+    tab = window.panel.changes
+    tab._stage(True)
+    tab.message.setText("한 번에")
+    tab._commit(push=True)
+    wait(lambda: window.panel.pull_btn.isEnabled() and G.get_status(world.mine).ahead == 0)
+    assert g(world.remote, "log", "-1", "--format=%s", "main") == "한 번에"
