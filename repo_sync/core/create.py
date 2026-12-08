@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import github
-from .git import GitError, git
+from .git import GitError, git, git_run
 
 GITIGNORE = """\
 # OS
@@ -64,3 +64,30 @@ def create_repo(home: Path | str, name: str, readme: bool, gitignore: bool, *,
         url = github.create_remote(path, github_name.strip() or name.strip(), description,
                                    private, push=committed)
     return path, url
+
+
+CLONE_TIMEOUT = 3600  # 큰 저장소는 오래 걸린다
+
+
+def name_from_url(url: str) -> str:
+    """원격 주소에서 폴더 이름으로 쓸 저장소 이름을 뽑는다."""
+    tail = url.strip().rstrip("/").replace("\\", "/")
+    tail = tail.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+    return tail.removesuffix(".git")
+
+
+def clone_repo(home: Path | str, url: str, name: str = "") -> Path:
+    """원격 저장소를 홈 폴더 안으로 받는다. 폴더 이름을 비우면 저장소 이름을 쓴다."""
+    url = url.strip()
+    if not url:
+        raise GitError("받을 저장소 주소를 입력하세요")
+    name = name.strip() or name_from_url(url)
+    if not name or name in (".", "..") or any(c in _BAD_CHARS for c in name):
+        raise GitError("폴더 이름으로 쓸 수 없는 이름입니다")
+    path = Path(home) / name
+    if path.exists():
+        raise GitError(f"이미 있는 폴더입니다: {path}")
+    r = git_run(home, "clone", "-q", "--", url, str(path), timeout=CLONE_TIMEOUT)
+    if not r.ok:
+        raise GitError(r.message)
+    return path

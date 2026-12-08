@@ -56,6 +56,26 @@ def create_remote(repo: Path | str, name: str, description: str, private: bool, 
     return r.text.strip().splitlines()[0] if r.text.strip() else ""
 
 
+@dataclass
+class RemoteRepo:
+    name: str  # owner/repo
+    url: str  # gh 에 설정된 방식(ssh 또는 https)의 클론 주소
+    description: str
+    private: bool
+
+
+def list_repos(limit: int = 300) -> list[RemoteRepo]:
+    """로그인한 계정의 GitHub 저장소 목록. 최근에 고친 것부터."""
+    r = _gh(["repo", "list", "--limit", str(limit),
+             "--json", "nameWithOwner,sshUrl,url,description,isPrivate"])
+    if not r.ok:
+        raise GitHubError(r.message)
+    use_ssh = _gh(["config", "get", "git_protocol", "--host", "github.com"]).text.strip() == "ssh"
+    return [RemoteRepo(d["nameWithOwner"], d["sshUrl"] if use_ssh else d["url"] + ".git",
+                       d.get("description") or "", bool(d.get("isPrivate")))
+            for d in json.loads(r.text)]
+
+
 def add_ssh_key(public_key_file: Path | str, title: str) -> None:
     """공개 키를 GitHub 계정에 등록한다."""
     r = _gh(["ssh-key", "add", str(public_key_file), "--title", title])

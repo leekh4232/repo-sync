@@ -150,3 +150,49 @@ def test_create_without_github_never_calls_gh(tmp_path, monkeypatch):
     fake = FakeGh(monkeypatch)
     C.create_repo(tmp_path, "plain", True, True)
     assert fake.calls == []
+
+
+@pytest.mark.parametrize("url,name", [
+    ("git@github.com:leekh4232/repo-sync.git", "repo-sync"),
+    ("https://github.com/leekh4232/repo-sync", "repo-sync"),
+    ("https://github.com/leekh4232/repo-sync.git/", "repo-sync"),
+    ("/local/path/remote.git", "remote"),
+    ("C:\\repos\\thing.git", "thing"),
+    ("host:plain", "plain"),
+])
+def test_name_from_url(url, name):
+    assert C.name_from_url(url) == name
+
+
+def test_clone_repo(world):
+    path = C.clone_repo(world.home, str(world.remote))
+    assert path == world.home / "remote" and (path / "a.txt").read_text() == "one\n"
+    st = get_status(path)
+    assert (st.branch, st.upstream) == ("main", "origin/main")
+    named = C.clone_repo(world.home, f"  {world.remote}  ", "[코딩] 받은 것")
+    assert named.name == "[코딩] 받은 것" and (named / ".git").is_dir()
+    with pytest.raises(GitError, match="이미 있는 폴더"):
+        C.clone_repo(world.home, str(world.remote))
+    with pytest.raises(GitError, match="주소"):
+        C.clone_repo(world.home, "  ")
+    with pytest.raises(GitError):
+        C.clone_repo(world.home, str(world.tmp / "nowhere.git"), "x")
+    assert not (world.home / "x").exists()  # 실패하면 폴더를 남기지 않는다
+
+
+def test_list_repos(monkeypatch):
+    data = [{"nameWithOwner": "me/a", "sshUrl": "git@github.com:me/a.git", "url": "https://github.com/me/a",
+             "description": None, "isPrivate": True}]
+    protocol = {"value": b"ssh\n"}
+
+    def fake(args, cwd=None, input=None):
+        if args[0] == "config":
+            return Result(0, protocol["value"], "")
+        assert args[:2] == ["repo", "list"]
+        return Result(0, json.dumps(data).encode(), "")
+
+    monkeypatch.setattr(GH, "_gh", fake)
+    r = GH.list_repos()[0]
+    assert (r.name, r.url, r.description, r.private) == ("me/a", "git@github.com:me/a.git", "", True)
+    protocol["value"] = b"https\n"
+    assert GH.list_repos()[0].url == "https://github.com/me/a.git"

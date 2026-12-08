@@ -297,3 +297,25 @@ def test_ssh_dialog_generate_and_choose(window, tmp_path):
         assert SSH.load_saved() == tmp_path / "id_new"
     finally:
         G.SSH_KEY = None
+
+
+def test_clone_dialog(window, world, monkeypatch):
+    repos = [GH.RemoteRepo("me/remote", str(world.remote), "설명", False),
+             GH.RemoteRepo("me/other", "git@github.com:me/other.git", "", True)]
+    monkeypatch.setattr(GH, "list_repos", lambda: repos)
+    d = dialogs.CloneDialog(window, world.home, (True, ""))
+    wait(lambda: d.repos.count() == 2)
+    d.filter.setText("remo")
+    assert d.repos.count() == 1 and "[공개]" in d.repos.item(0).text()
+    d.repos.setCurrentRow(0)
+    assert d.url.text() == str(world.remote) and d.name.placeholderText() == "remote"
+    d._clone()
+    wait(lambda: d.cloned is not None)
+    assert (world.home / "remote" / "a.txt").exists()
+    # 이미 받은 저장소는 목록에 표시된다
+    d2 = dialogs.CloneDialog(window, world.home, (True, ""))
+    wait(lambda: d2.repos.count() == 2)
+    assert "이미 있음" in d2.repos.item(0).text() and "이미 있음" not in d2.repos.item(1).text()
+    # gh 가 없어도 주소를 직접 넣어 받을 수 있다
+    d3 = dialogs.CloneDialog(window, world.home, (False, "gh 없음."))
+    assert not d3.repos.isEnabled() and d3.clone_btn.isEnabled()

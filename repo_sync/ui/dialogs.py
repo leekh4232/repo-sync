@@ -635,3 +635,102 @@ class SshDialog(QDialog):
         run_async(lambda: SSH.test_github(key),
                   lambda r: self._done(("연결 성공: " if r[0] else "연결 실패: ") + r[1]),
                   lambda msg: self._done(f"연결 실패: {msg}"))
+
+
+class CloneDialog(QDialog):
+    """원격 저장소를 홈 폴더 안으로 받는다."""
+
+    def __init__(self, parent, home: Path, gh_state: tuple[bool, str] | None):
+        super().__init__(parent)
+        self.home = home
+        self.cloned: Path | None = None
+        self._repos: list[GH.RemoteRepo] = []
+        self.setWindowTitle("저장소 클론")
+        self.resize(720, 600)
+
+        self.url = QLineEdit(placeholderText="git@github.com:owner/repo.git 또는 https://…")
+        self.url.textChanged.connect(self._url_changed)
+        self.name = QLineEdit()
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.addRow("저장소 주소", self.url)
+        form.addRow("폴더 이름", self.name)
+
+        self.filter = QLineEdit(placeholderText="이름으로 찾기")
+        self.filter.textChanged.connect(self._fill)
+        self.repos = QListWidget()
+        self.repos.currentItemChanged.connect(self._picked)
+        self.repos.itemDoubleClicked.connect(lambda *_: self._clone())
+        self.notice = label(name="muted")
+        self.notice.setWordWrap(True)
+
+        self.status = label(f"받을 위치: {home}", "muted")
+        self.clone_btn = button("클론", self._clone, "primary")
+        close_btn = button("닫기", self.reject)
+        bottom = QHBoxLayout()
+        bottom.addWidget(self.status, 1)
+        bottom.addWidget(close_btn)
+        bottom.addWidget(self.clone_btn)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+        lay.addLayout(form)
+        lay.addWidget(label("내 GitHub 저장소 (고르면 주소가 채워집니다)", "section"))
+        lay.addWidget(self.filter)
+        lay.addWidget(self.repos, 1)
+        lay.addWidget(self.notice)
+        lay.addLayout(bottom)
+
+        ok, why = gh_state or (False, "gh CLI 상태를 확인하는 중입니다. 주소를 직접 입력해 받을 수 있습니다.")
+        if ok:
+            self.notice.setText("목록을 읽는 중…")
+            run_async(GH.list_repos, self._listed, lambda msg: self.notice.setText(f"목록을 읽지 못했습니다: {msg}"))
+        else:
+            self.notice.setText(why + " 주소를 직접 입력하면 받을 수 있습니다." if gh_state else why)
+            self.filter.setEnabled(False)
+            self.repos.setEnabled(False)
+
+    def _listed(self, repos: list[GH.RemoteRepo]) -> None:
+        self._repos = repos
+        self.notice.setText(f"저장소 {len(repos)}개")
+        self._fill()
+
+    def _fill(self) -> None:
+        word = self.filter.text().strip().lower()
+        here = {p.name.lower() for p in self.home.iterdir()} if self.home.is_dir() else set()
+        self.repos.clear()
+        for r in self._repos:
+            if word and word not in r.name.lower():
+                continue
+            mark = "  · 이미 있음" if C.name_from_url(r.url).lower() in here else ""
+            lock = "비공개" if r.private else "공개"
+            item = QListWidgetItem(f"{r.name}   [{lock}]{mark}" + (f"\n{r.description}" if r.description else ""))
+            item.setData(_DATA, r.url)
+            self.repos.addItem(item)
+
+    def _picked(self, item, _prev) -> None:
+        if item is not None:
+            self.url.setText(item.data(_DATA))
+
+    def _url_changed(self, text: str) -> None:
+        self.name.setPlaceholderText(C.name_from_url(text) or "비우면 저장소 이름과 같게")
+
+    def _clone(self) -> None:
+        home, url, name = self.home, self.url.text(), self.name.text()
+        self.clone_btn.setEnabled(False)
+        self.status.setText("받는 중… 저장소가 크면 오래 걸립니다.")
+        run_async(lambda: C.clone_repo(home, url, name), self._cloned, self._failed)
+
+    def _cloned(self, path: Path) -> None:
+        self.cloned = path
+        self.accept()
+
+    def _failed(self, message: str) -> None:
+        self.clone_btn.setEnabled(True)
+        self.status.setText(f"받을 위치: {self.home}")
+        warn(self, "저장소 클론", message)
+
+    def reject(self) -> None:  # 받는 도중에는 닫지 않는다
+        if self.clone_btn.isEnabled():
+            super().reject()

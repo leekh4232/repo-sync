@@ -15,7 +15,7 @@ from ..core import settings
 from ..core import sync as S
 from ..core.sync import Outcome
 from .common import button, label, run_async, warn
-from .dialogs import ConflictDialog, CreateDialog, SshDialog, SyncDialog
+from .dialogs import CloneDialog, ConflictDialog, CreateDialog, SshDialog, SyncDialog
 from .explorer import Explorer
 from .repo_panel import RepoPanel
 
@@ -41,6 +41,7 @@ class MainWindow(QMainWindow):
             ("홈 폴더 변경", "관리할 홈 폴더를 바꿈", self.choose_home, ""),
             ("원격 확인", "모든 저장소를 fetch 해 앞섬·뒤처짐을 새로 계산", lambda: self.refresh(fetch=True), ""),
             ("새로 고침", "홈 폴더를 다시 훑어 상태를 읽음", self.refresh, ""),
+            ("↓  클론", "원격 저장소를 홈 폴더로 받기", self.open_clone, ""),
             ("＋  새 저장소", "홈 폴더에 새 저장소 만들기", self.open_create, ""),
             ("⟳  일괄 작업", "모든(또는 체크한) 저장소를 동기화·pull·커밋·push", self.open_sync, "primary"),
         ):
@@ -137,6 +138,12 @@ class MainWindow(QMainWindow):
 
     def open_ssh(self) -> None:
         SshDialog(self, self.gh_state).exec()
+
+    def open_clone(self) -> None:
+        dialog = CloneDialog(self, self.home, self.gh_state)
+        if dialog.exec():
+            self.statusBar().showMessage(f"받았습니다: {dialog.cloned}")
+            self.refresh()
 
     def open_create(self) -> None:
         dialog = CreateDialog(self, self.home, self.gh_state)
