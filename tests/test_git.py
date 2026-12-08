@@ -143,3 +143,50 @@ def test_branches(world):
     G.switch_branch(world.mine, rb)
     st = G.get_status(world.mine)
     assert (st.branch, st.upstream) == ("remote-only", "origin/remote-only")
+
+
+def test_file_log_follows_rename(world):
+    commit(world.mine, "a.txt", "one\ntwo\n", "둘째 줄")
+    g(world.mine, "mv", "a.txt", "renamed.txt")
+    g(world.mine, "commit", "-q", "-m", "이름 변경")
+    commit(world.mine, "renamed.txt", "one\ntwo\nthree\n", "셋째 줄")
+    commit(world.mine, "other.txt", "x\n", "다른 파일")
+    versions = G.file_log(world.mine, "renamed.txt")
+    assert [(v.subject, v.path) for v in versions] == [
+        ("셋째 줄", "renamed.txt"), ("이름 변경", "renamed.txt"), ("둘째 줄", "a.txt"), ("first", "a.txt")]
+    assert "+three" in G.commit_diff(world.mine, versions[0].sha, versions[0].path)
+    assert G.file_at(world.mine, versions[2].sha, versions[2].path) == "one\ntwo\n"
+    assert G.file_log(world.mine, "없는 파일.txt") == []
+
+
+def test_restore_to_makes_new_commit_and_keeps_history(world):
+    first = g(world.mine, "rev-parse", "HEAD")
+    commit(world.mine, "a.txt", "changed\n", "수정")
+    commit(world.mine, "added.txt", "new\n", "추가")
+    assert G.restore_to(world.mine, first) is True
+    assert (world.mine / "a.txt").read_text() == "one\n" and not (world.mine / "added.txt").exists()
+    subjects = g(world.mine, "log", "--format=%s").splitlines()
+    assert subjects[1:] == ["추가", "수정", "first"] and subjects[0].startswith("되돌리기: ")
+    assert not G.get_status(world.mine).dirty
+    assert G.restore_to(world.mine, first) is False  # 이미 같은 내용
+    # 다시 앞으로 돌아올 수도 있다
+    assert G.restore_to(world.mine, "HEAD~1") is True
+    assert (world.mine / "added.txt").read_text() == "new\n"
+
+
+def test_reset_to_drops_later_commits(world):
+    first = g(world.mine, "rev-parse", "HEAD")
+    commit(world.mine, "a.txt", "changed\n", "수정")
+    G.reset_to(world.mine, first)
+    assert g(world.mine, "log", "--format=%s") == "first" and (world.mine / "a.txt").read_text() == "one\n"
+
+
+def test_revert_refuses_dirty_or_in_progress(world):
+    import pytest
+    first = g(world.mine, "rev-parse", "HEAD")
+    commit(world.mine, "a.txt", "changed\n", "수정")
+    write(world.mine, "wip.txt", "w\n")
+    for fn in (G.restore_to, G.reset_to):
+        with pytest.raises(G.GitError, match="커밋하지 않은 변경"):
+            fn(world.mine, first)
+    assert (world.mine / "wip.txt").exists() and g(world.mine, "log", "-1", "--format=%s") == "수정"

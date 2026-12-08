@@ -291,6 +291,72 @@ def commit_diff(repo: Path | str, sha: str, file: str | None = None) -> str:
     return git(repo, "show", "--format=", sha, *tail)
 
 
+@dataclass
+class FileVersion:
+    sha: str
+    short: str
+    subject: str
+    author: str
+    date: str
+    path: str  # 그 커밋 시점의 파일 경로 (이름이 바뀌었으면 지금과 다르다)
+
+
+def file_log(repo: Path | str, file: str, limit: int = 300) -> list[FileVersion]:
+    """파일 하나가 바뀐 커밋들. 이름이 바뀌기 전의 이력까지 따라간다."""
+    fmt = "%x1e" + "%x1f".join(["%H", "%h", "%s", "%an", "%ad"])
+    r = git_run(repo, "log", "--follow", "--name-only", f"--max-count={limit}",
+                "--date=format:%Y-%m-%d %H:%M", f"--pretty=format:{fmt}", "--", file)
+    if not r.ok:
+        return []
+    out = []
+    for block in r.text.split("\x1e")[1:]:
+        head, _, names = block.partition("\n")
+        sha, short, subject, author, date = head.split("\x1f")
+        path = next((n for n in names.splitlines() if n.strip()), file)
+        out.append(FileVersion(sha, short, subject, author, date, path))
+    return out
+
+
+def file_at(repo: Path | str, sha: str, path: str) -> str:
+    """그 커밋 시점의 파일 전체 내용."""
+    r = git_run(repo, "show", f"{sha}:{path}")
+    if not r.ok:
+        return "(이 커밋에서 삭제된 파일)"
+    return "(바이너리 파일)" if is_binary(r.out) else r.text
+
+
+# ---------------------------------------------------------------- 특정 버전으로 되돌리기
+
+def _ensure_revertible(repo: Path | str) -> None:
+    st = get_status(repo)
+    if st.error:
+        raise GitError(st.error)
+    if st.in_progress:
+        raise GitError(f"{_IN_PROGRESS_LABEL[st.in_progress]}이라 되돌릴 수 없습니다")
+    if st.dirty:
+        raise GitError("커밋하지 않은 변경이 있어 되돌릴 수 없습니다. 먼저 커밋하거나 변경을 정리하세요.")
+
+
+def restore_to(repo: Path | str, sha: str) -> bool:
+    """저장소 내용을 그 커밋 시점으로 되돌리는 새 커밋을 만든다. 히스토리는 그대로 남는다.
+
+    이미 같은 내용이라 커밋할 것이 없으면 False.
+    """
+    _ensure_revertible(repo)
+    short = git(repo, "rev-parse", "--short", sha).strip()
+    git(repo, "restore", f"--source={sha}", "--staged", "--worktree", "--", ":/")
+    if git_run(repo, "diff", "--cached", "--quiet").ok:
+        return False
+    git(repo, "commit", "-q", "-m", f"되돌리기: {short} 시점의 내용으로 복원")
+    return True
+
+
+def reset_to(repo: Path | str, sha: str) -> None:
+    """브랜치를 그 커밋으로 옮긴다(reset --hard). 그 뒤의 커밋은 히스토리에서 사라진다."""
+    _ensure_revertible(repo)
+    git(repo, "reset", "--hard", "-q", sha)
+
+
 # ---------------------------------------------------------------- 변경 파일
 
 def is_binary(data: bytes) -> bool:

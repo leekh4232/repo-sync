@@ -6,7 +6,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QHBoxLayout, QInputDialog, QLabel,
-                               QLineEdit, QListWidget, QListWidgetItem, QPushButton, QSplitter,
+                               QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSplitter,
                                QStackedWidget, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
                                QWidget)
 
@@ -147,6 +147,7 @@ class ChangesTab(QWidget):
 
 class HistoryTab(QWidget):
     PAGE = 300
+    changed = Signal()
 
     def __init__(self):
         super().__init__()
@@ -166,8 +167,13 @@ class HistoryTab(QWidget):
         top = QWidget()
         tl = QVBoxLayout(top)
         tl.setContentsMargins(0, 0, 0, 0)
+        self.revert_btn = button("고른 버전으로 저장소 되돌리기…", self._ask_revert)
+        actions = QHBoxLayout()
+        actions.addWidget(self.more)
+        actions.addStretch()
+        actions.addWidget(self.revert_btn)
         tl.addWidget(self.commits)
-        tl.addWidget(self.more)
+        tl.addLayout(actions)
         bottom = QSplitter(Qt.Orientation.Horizontal)
         bottom.addWidget(self.files)
         bottom.addWidget(self.diff)
@@ -199,6 +205,42 @@ class HistoryTab(QWidget):
 
     def _load_more(self) -> None:
         self._append(G.log(self.repo, self.PAGE, skip=self.commits.topLevelItemCount()))
+
+    def _ask_revert(self) -> None:
+        item = self.commits.currentItem()
+        if item is None:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("저장소 되돌리기")
+        box.setText(f"저장소를 {item.text(4)} 「{item.text(1)}」 시점으로 되돌립니다.")
+        box.setInformativeText(
+            "새 커밋으로 되돌리기: 파일 내용을 그 시점으로 되돌리는 커밋을 하나 더 만듭니다. "
+            "그 뒤의 커밋은 히스토리에 그대로 남아 다시 돌아올 수 있고, 평소처럼 push 할 수 있습니다.\n\n"
+            "그 뒤 커밋 버리기: 브랜치를 그 커밋으로 옮깁니다(reset --hard). 그 뒤의 커밋이 히스토리에서 "
+            "사라집니다. 이미 push 한 커밋이었다면 다음 pull·동기화 때 다시 들어옵니다.")
+        safe = box.addButton("새 커밋으로 되돌리기 (권장)", QMessageBox.ButtonRole.AcceptRole)
+        hard = box.addButton("그 뒤 커밋 버리기", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("취소", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(safe)
+        box.exec()
+        if box.clickedButton() is safe:
+            self._revert(hard=False)
+        elif box.clickedButton() is hard:
+            self._revert(hard=True)
+
+    def _revert(self, hard: bool) -> None:
+        item = self.commits.currentItem()
+        if item is None:
+            return
+        sha = item.data(0, _DATA)
+        try:
+            if hard:
+                G.reset_to(self.repo, sha)
+            elif not G.restore_to(self.repo, sha):
+                warn(self, "저장소 되돌리기", "이미 그 버전과 내용이 같아 되돌릴 것이 없습니다.")
+        except G.GitError as e:
+            warn(self, "저장소 되돌리기", str(e))
+        self.changed.emit()
 
     def _commit_selected(self, item: QTreeWidgetItem | None, _prev) -> None:
         self.files.clear()
@@ -412,32 +454,77 @@ class PagesTab(QWidget):
 
 
 class FileTab(QWidget):
-    LIMIT = 2_000_000
+    """왼쪽에서 고른 파일이 바뀌어 온 이력."""
 
     def __init__(self):
         super().__init__()
-        self.path_label = label("왼쪽에서 파일을 고르면 내용이 보입니다.", "muted")
+        self.repo: Path | None = None
+        self.file: Path | None = None
+        self.path_label = label("왼쪽에서 파일을 고르면 그 파일이 바뀐 이력이 보입니다.", "muted")
         self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.view = TextView()
+        self.versions = QTreeWidget()
+        self.versions.setHeaderLabels(["메시지", "작성자", "날짜", "해시"])
+        self.versions.setRootIsDecorated(False)
+        self.versions.setUniformRowHeights(True)
+        for col, width in enumerate([360, 90, 150]):
+            self.versions.setColumnWidth(col, width)
+        self.versions.currentItemChanged.connect(lambda *_: self._show())
+        self.whole = QCheckBox("그 시점의 파일 전체 보기")
+        self.whole.toggled.connect(lambda _on: self._show())
+        self.view = TextView(diff=True)
+
+        bottom = QWidget()
+        bl = QVBoxLayout(bottom)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.addWidget(self.whole)
+        bl.addWidget(self.view)
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.addWidget(self.versions)
+        split.addWidget(bottom)
+        split.setSizes([220, 360])
         lay = QVBoxLayout(self)
         lay.addWidget(self.path_label)
-        lay.addWidget(self.view)
+        lay.addWidget(split)
 
-    def load(self, _repo: Path, _st: G.RepoStatus) -> None:
-        pass
+    def load(self, repo: Path, _st: G.RepoStatus) -> None:
+        self.repo = repo
+        self._reload()
 
     def show_file(self, path: Path) -> None:
-        self.path_label.setText(str(path))
-        try:
-            if path.stat().st_size > self.LIMIT:
-                self.view.setPlainText("(파일이 커서 미리보기를 생략함)")
-                return
-            data = path.read_bytes()
-        except OSError as e:
-            self.view.setPlainText(str(e))
+        self.file = path
+        self._reload()
+
+    def _reload(self) -> None:
+        self.versions.clear()
+        self.view.clear()
+        if self.file is None:
             return
-        self.view.setPlainText("(바이너리 파일)" if G.is_binary(data)
-                               else data.decode("utf-8", errors="replace"))
+        if self.repo is None or self.repo not in self.file.parents:
+            self.path_label.setText(f"{self.file} — 고른 저장소 안의 파일이 아닙니다.")
+            return
+        rel = self.file.relative_to(self.repo).as_posix()
+        found = G.file_log(self.repo, rel)
+        for v in found:
+            item = QTreeWidgetItem([v.subject, v.author, v.date, v.short])
+            item.setData(0, _DATA, v)
+            self.versions.addTopLevelItem(item)
+        if found:
+            self.path_label.setText(f"{rel} — 이 파일이 바뀐 커밋 {len(found)}개")
+            self.versions.setCurrentItem(self.versions.topLevelItem(0))
+        else:
+            self.path_label.setText(f"{rel} — 아직 커밋된 적이 없는 파일입니다.")
+
+    def _show(self) -> None:
+        item = self.versions.currentItem()
+        if item is None or self.repo is None:
+            return
+        v: G.FileVersion = item.data(0, _DATA)
+        try:
+            text = (G.file_at(self.repo, v.sha, v.path) if self.whole.isChecked()
+                    else G.commit_diff(self.repo, v.sha, v.path))
+        except G.GitError as e:
+            text = str(e)
+        self.view.setPlainText(text)
 
 
 class RepoPanel(QWidget):
@@ -486,12 +573,13 @@ class RepoPanel(QWidget):
         self.tabs = QTabWidget()
         for tab, text in ((self.changes, "변경 사항"), (self.history, "히스토리"),
                            (self.branches, "브랜치"), (self.pages, "GitHub Pages"),
-                           (self.file, "파일")):
+                           (self.file, "파일 히스토리")):
             self.tabs.addTab(tab, text)
         self.tabs.currentChanged.connect(lambda _i: self._load_tab())
         self.changes.changed.connect(self.reload)
         self.changes.pushRequested.connect(lambda: self._network("push 하는 중…", S.push_repo))
         self.branches.changed.connect(self.reload)
+        self.history.changed.connect(self.reload)
 
         body = QWidget()
         bl = QVBoxLayout(body)
@@ -520,6 +608,7 @@ class RepoPanel(QWidget):
             self.reload()
 
     def show_file(self, path: Path, switch: bool) -> None:
+        self.file.repo = self.repo  # 파일 탭이 열려 있지 않아도 어느 저장소의 파일인지 알게 한다
         self.file.show_file(path)
         if switch:
             self.tabs.setCurrentWidget(self.file)

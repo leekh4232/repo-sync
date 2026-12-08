@@ -55,7 +55,10 @@ def test_scan_shows_repo_and_status(window, world):
 
 
 def test_navigate_like_file_explorer(window, world):
-    write(world.mine, "docs/guide.md", "# guide\n")
+    commit(world.mine, "docs/guide.md", "# guide\n", "안내서 추가")
+    commit(world.mine, "docs/guide.md", "# guide\n\n둘째 줄\n", "안내서 보강")
+    window.refresh()
+    wait(lambda: top(window).text(1) == "↑2")
     ex = window.explorer
     ex.tree.setCurrentItem(top(window))
     assert window.panel.repo == world.mine
@@ -68,7 +71,14 @@ def test_navigate_like_file_explorer(window, world):
     assert ex.path_label.text() == str(world.mine / "docs") and top(window).text(0) == "guide.md"
     assert ex.current_repo() == world.mine
     ex.tree.setCurrentItem(top(window))
-    assert "# guide" in window.panel.file.view.toPlainText()
+    # 파일을 고르면 그 파일이 바뀐 이력이 보인다
+    ft = window.panel.file
+    assert [ft.versions.topLevelItem(i).text(0) for i in range(2)] == ["안내서 보강", "안내서 추가"]
+    assert "+둘째 줄" in ft.view.toPlainText()
+    ft.versions.setCurrentItem(ft.versions.topLevelItem(1))
+    assert "+# guide" in ft.view.toPlainText() and "둘째 줄" not in ft.view.toPlainText()
+    ft.whole.setChecked(True)
+    assert ft.view.toPlainText() == "# guide\n"
     ex.go_up()
     assert ex.root == world.mine
     ex.go_up()
@@ -251,3 +261,18 @@ def test_right_click_action_on_single_repo(window, world, monkeypatch):
     g(world.mine, "switch", "-q", "-c", "feature")
     window.run_repo_action(world.mine, "push")
     wait(lambda: G.get_status(world.mine).upstream == "origin/feature")
+
+
+def test_revert_repo_from_history_tab(window, world):
+    commit(world.mine, "a.txt", "changed\n", "수정")
+    window.explorer.tree.setCurrentItem(top(window))
+    panel = window.panel
+    panel.tabs.setCurrentWidget(panel.history)
+    h = panel.history
+    h.commits.setCurrentItem(h.commits.topLevelItem(1))  # first
+    h._revert(hard=False)
+    assert (world.mine / "a.txt").read_text() == "one\n"
+    assert h.commits.topLevelItemCount() == 3 and "되돌리기" in h.commits.topLevelItem(0).text(1)
+    h.commits.setCurrentItem(h.commits.topLevelItem(2))
+    h._revert(hard=True)
+    assert h.commits.topLevelItemCount() == 1
