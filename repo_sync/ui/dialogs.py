@@ -542,6 +542,10 @@ class SshDialog(QDialog):
         lay.addWidget(label("git 이 사용할 키", "section"))
         lay.addWidget(self.current)
         lay.addLayout(row)
+        per_repo = label("저장소마다 다른 키를 쓰려면 저장소를 오른쪽 클릭해 「이 저장소의 SSH 키 지정…」을 고르세요. "
+                         "저장소에 지정한 키가 여기서 고른 키보다 먼저 쓰입니다.", "muted")
+        per_repo.setWordWrap(True)
+        lay.addWidget(per_repo)
         lay.addWidget(label("공개 키", "section"))
         lay.addWidget(self.public)
         lay.addLayout(keys)

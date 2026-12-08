@@ -12,6 +12,7 @@ from .. import __version__
 from ..core import git as G
 from ..core import github as GH
 from ..core import settings
+from ..core import ssh as SSH
 from ..core import sync as S
 from ..core.sync import Outcome
 from .common import button, label, run_async, warn
@@ -71,6 +72,7 @@ class MainWindow(QMainWindow):
         self.panel.statusChanged.connect(self._repo_status_changed)
         self.panel.conflictRequested.connect(self.open_conflict)
         self.explorer.actionRequested.connect(self.run_repo_action)
+        self.explorer.sshKeyRequested.connect(self.choose_repo_ssh_key)
 
         self._apply_home()
         run_async(GH.availability, self._gh_checked)
@@ -138,6 +140,26 @@ class MainWindow(QMainWindow):
 
     def open_ssh(self) -> None:
         SshDialog(self, self.gh_state).exec()
+
+    def choose_repo_ssh_key(self, repo: Path, choose: bool) -> None:
+        """저장소 하나에만 쓸 SSH 키를 고르게 하거나(choose), 지정을 푼다."""
+        path = None
+        if choose:
+            start = SSH.ssh_dir() if SSH.ssh_dir().is_dir() else Path.home()
+            path, _ = QFileDialog.getOpenFileName(self, f"{repo.name} — SSH 개인 키 파일 선택", str(start))
+            if not path:
+                return
+        self.set_repo_ssh_key(repo, path)
+
+    def set_repo_ssh_key(self, repo: Path, path: Path | str | None) -> None:
+        try:
+            SSH.set_repo_key(repo, path)
+        except SSH.SshError as e:
+            warn(self, f"{repo.name}: SSH 키", str(e))
+            return
+        self.explorer.update_status(G.get_status(repo))
+        self.statusBar().showMessage(f"{repo.name}: 이 저장소는 이제 {Path(path).name} 키를 씁니다." if path
+                                     else f"{repo.name}: 저장소의 키 지정을 풀었습니다.")
 
     def open_clone(self) -> None:
         dialog = CloneDialog(self, self.home, self.gh_state)

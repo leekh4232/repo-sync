@@ -299,6 +299,20 @@ def test_ssh_dialog_generate_and_choose(window, tmp_path):
         G.SSH_KEY = None
 
 
+def test_repo_ssh_key_from_context_menu(window, world, tmp_path):
+    from repo_sync.ui.explorer import status_badges
+    key = tmp_path / "id_work"
+    key.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nx\n")
+    window.set_repo_ssh_key(world.mine, key)
+    st = window.explorer.statuses[world.mine]
+    assert st.ssh_key == key.as_posix() and [b[0] for b in status_badges(st)] == ["키", "최신"]
+    assert top(window).text(1) == "최신" and "id_work" in top(window).toolTip(1)
+    assert "id_work" in window.statusBar().currentMessage()
+    window.explorer.sshKeyRequested.emit(world.mine, False)  # 우클릭 메뉴의 「해제」
+    st = window.explorer.statuses[world.mine]
+    assert st.ssh_key is None and [b[0] for b in status_badges(st)] == ["최신"]
+
+
 def test_clone_dialog(window, world, monkeypatch):
     repos = [GH.RemoteRepo("me/remote", str(world.remote), "설명", False),
              GH.RemoteRepo("me/other", "git@github.com:me/other.git", "", True)]

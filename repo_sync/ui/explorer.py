@@ -36,7 +36,10 @@ def status_badges(st: RepoStatus) -> list[tuple[str, object]]:
         out.append(("분리된 HEAD", GRAY))
     elif st.upstream is None:
         out.append(("추적 없음", GRAY))
-    return out or [("최신", GREEN)]
+    out = out or [("최신", GREEN)]
+    if st.ssh_key:  # 칸이 좁아도 잘리지 않게 짧게, 맨 앞에. 어떤 키인지는 말풍선에 적는다
+        out.insert(0, ("키", GRAY))
+    return out
 
 
 class Explorer(QWidget):
@@ -44,6 +47,7 @@ class Explorer(QWidget):
     fileSelected = Signal(object)  # Path
     fileOpened = Signal(object)  # Path, 두 번 눌러 연 파일
     actionRequested = Signal(object, str)  # 저장소, 작업 종류(sync / pull / commit / push / commit_push)
+    sshKeyRequested = Signal(object, bool)  # 저장소, True 지정 / False 해제
 
     def __init__(self):
         super().__init__()
@@ -204,7 +208,8 @@ class Explorer(QWidget):
         if st:
             item.setText(1, status_text(st))
             item.setData(1, BADGES, status_badges(st))
-            item.setToolTip(1, st.error or (f"브랜치 {st.branch}" if st.branch else "분리된 HEAD"))
+            tip = st.error or (f"브랜치 {st.branch}" if st.branch else "분리된 HEAD")
+            item.setToolTip(1, f"{tip}\n이 저장소의 SSH 키  {st.ssh_key}" if st.ssh_key else tip)
 
     def _refresh_status_cells(self) -> None:
         self._filling = True
@@ -252,6 +257,12 @@ class Explorer(QWidget):
         for key, (text, _needs_message) in ACTIONS.items():
             menu.addAction(text).triggered.connect(
                 lambda _checked=False, k=key: self.actionRequested.emit(repo, k))
+        menu.addSeparator()
+        menu.addAction("이 저장소의 SSH 키 지정…").triggered.connect(
+            lambda _checked=False: self.sshKeyRequested.emit(repo, True))
+        unset = menu.addAction("이 저장소의 키 지정 해제")
+        unset.setEnabled(bool(self.statuses[repo].ssh_key))
+        unset.triggered.connect(lambda _checked=False: self.sshKeyRequested.emit(repo, False))
         menu.exec(self.tree.viewport().mapToGlobal(pos))
 
     def _set_repo(self, repo: Path | None) -> None:

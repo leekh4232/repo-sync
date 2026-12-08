@@ -97,6 +97,48 @@ def test_chosen_key_reaches_real_ssh_call(tmp_path, world, monkeypatch):
     assert "id_x" in r.err and "IdentitiesOnly=yes" in r.err
 
 
+def _fake_key(path):
+    path.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nx\n")
+    return path
+
+
+def test_repo_key_is_written_to_repo_config_and_removed(tmp_path, world):
+    key = _fake_key(tmp_path / "id it's repo")
+    assert G.get_status(world.mine).ssh_key is None
+    SSH.set_repo_key(world.mine, key)
+    assert g(world.mine, "config", "--local", "core.sshCommand") == G.ssh_command(key)
+    st = G.get_status(world.mine)
+    assert st.ssh_key == key.as_posix() and G.get_status(world.other).ssh_key is None
+    SSH.set_repo_key(world.mine, None)
+    assert G.get_status(world.mine).ssh_key is None
+    SSH.set_repo_key(world.mine, None)  # 이미 없어도 오류가 아니다
+    with pytest.raises(SSH.SshError, match="없습니다"):
+        SSH.set_repo_key(world.mine, tmp_path / "nope")
+
+
+def test_hand_written_ssh_command_is_shown_as_is(world):
+    g(world.mine, "config", "--local", "core.sshCommand", "ssh -F /tmp/other_config")
+    assert G.get_status(world.mine).ssh_key == "ssh -F /tmp/other_config"
+
+
+def test_repo_key_wins_over_app_key_in_real_ssh_call(tmp_path, world, monkeypatch):
+    """우선순위: 저장소별 키 → 앱 전체 키. git 의 추적 출력으로 실제 ssh 호출을 확인한다."""
+    app_key, repo_key = _fake_key(tmp_path / "id_app"), _fake_key(tmp_path / "id_repo")
+    SSH.activate(app_key)
+    SSH.set_repo_key(world.mine, repo_key)
+    monkeypatch.setenv("GIT_TRACE", "1")
+    url = "ssh://git@127.0.0.1:1/none.git"
+    mine = G.git_run(world.mine, "ls-remote", url)
+    assert "id_repo" in mine.err and "id_app" not in mine.err
+    other = G.git_run(world.other, "ls-remote", url)  # 따로 지정하지 않은 저장소는 앱의 키
+    assert "id_app" in other.err and "id_repo" not in other.err
+    SSH.set_repo_key(world.mine, None)
+    assert "id_app" in G.git_run(world.mine, "ls-remote", url).err
+    SSH.activate(None)  # 앱의 키가 없어도 저장소 키는 git 이 직접 읽는다
+    SSH.set_repo_key(world.mine, repo_key)
+    assert "id_repo" in G.git_run(world.mine, "ls-remote", url).err
+
+
 def test_add_ssh_key_to_github(monkeypatch, tmp_path):
     calls = []
 

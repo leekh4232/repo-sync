@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -29,17 +30,36 @@ class GitError(Exception):
     pass
 
 
-def _env() -> dict[str, str]:
+# 원격과 통신하는 명령. 저장소에 따로 지정한 키가 있는지 이 명령들에서만 확인한다.
+_REMOTE_COMMANDS = {"fetch", "pull", "push", "ls-remote"}
+
+
+def ssh_command(key: Path | str) -> str:
+    """git 이 이 키만 쓰게 하는 ssh 명령. GIT_SSH_COMMAND 와 core.sshCommand 에 쓴다."""
+    quoted = "'" + Path(key).as_posix().replace("'", "'\\''") + "'"
+    return f"ssh -i {quoted} -o IdentitiesOnly=yes"
+
+
+def repo_ssh_command(repo: Path | str) -> str | None:
+    """저장소에 따로 지정된 ssh 명령(.git/config 의 core.sshCommand). 없으면 None."""
+    r = run(["git", "config", "--local", "--get", "core.sshCommand"], cwd=str(repo),
+            timeout=LOCAL_TIMEOUT, env=_GIT_ENV)
+    return (r.text.strip() or None) if r.ok else None
+
+
+def _env(repo: Path | str, args: tuple[str, ...]) -> dict[str, str]:
     if SSH_KEY is None:
         return _GIT_ENV
-    quoted = "'" + SSH_KEY.as_posix().replace("'", "'\\''") + "'"
-    return {**_GIT_ENV, "GIT_SSH_COMMAND": f"ssh -i {quoted} -o IdentitiesOnly=yes"}
+    # 환경 변수는 저장소 설정보다 먼저 적용된다. 저장소에 지정한 키가 있으면 앱의 키를 넘기지 않는다.
+    if args and args[0] in _REMOTE_COMMANDS and repo_ssh_command(repo):
+        return _GIT_ENV
+    return {**_GIT_ENV, "GIT_SSH_COMMAND": ssh_command(SSH_KEY)}
 
 
 def git_run(repo: Path | str, *args: str, input: bytes | None = None,
             timeout: float = LOCAL_TIMEOUT) -> Result:
     return run(["git", "-c", "core.quotepath=false", *args], cwd=str(repo),
-               input=input, timeout=timeout, env=_env())
+               input=input, timeout=timeout, env=_env(repo, args))
 
 
 def git(repo: Path | str, *args: str, input: bytes | None = None,
@@ -111,6 +131,20 @@ class RepoStatus:
     conflicted: list[str] = field(default_factory=list)
     in_progress: str | None = None  # merge / rebase / cherry-pick / revert
     error: str | None = None
+    ssh_command: str | None = None  # 이 저장소에만 지정된 ssh 명령(core.sshCommand)
+
+    @property
+    def ssh_key(self) -> str | None:
+        """이 저장소에만 지정된 SSH 키 파일. 키 파일을 알 수 없는 명령이면 명령 전체."""
+        if not self.ssh_command:
+            return None
+        try:
+            words = shlex.split(self.ssh_command)
+        except ValueError:
+            return self.ssh_command
+        if "-i" in words[:-1]:
+            return words[words.index("-i") + 1]
+        return self.ssh_command
 
     @property
     def untracked(self) -> list[str]:
@@ -199,6 +233,7 @@ def get_status(repo: Path | str) -> RepoStatus:
         text = git(repo, "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all")
         st = parse_status(repo, text)
         st.in_progress = in_progress(repo)
+        st.ssh_command = repo_ssh_command(repo)
         return st
     except GitError as e:
         return RepoStatus(path=repo, error=str(e))

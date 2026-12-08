@@ -85,6 +85,21 @@ def activate(path: Path | str | None) -> None:
     settings.save(data)
 
 
+def set_repo_key(repo: Path | str, path: Path | str | None) -> None:
+    """저장소 하나에만 쓸 키를 그 저장소의 git 설정(core.sshCommand)에 적는다. None 이면 지운다.
+
+    저장소 설정이라 터미널의 git 에도 똑같이 적용되고, 앱 전체에 지정한 키보다 먼저 쓰인다.
+    """
+    if path is None:
+        r = G.git_run(repo, "config", "--local", "--unset-all", "core.sshCommand")
+        if not r.ok and r.code != 5:  # 5: 지울 설정이 없음
+            raise SshError(r.message)
+        return
+    r = G.git_run(repo, "config", "--local", "core.sshCommand", G.ssh_command(validate(path)))
+    if not r.ok:
+        raise SshError(r.message)
+
+
 def load_saved() -> Path | None:
     """저장해 둔 키를 다시 적용한다. 파일이 없어졌으면 기본값으로 둔다."""
     value = settings.load().get("ssh_key")
