@@ -473,6 +473,71 @@ def test_branch_merge_delete_and_tag(window, world, monkeypatch):
     assert "v0.9" in panel.history.commits.topLevelItem(0).text(1)
 
 
+def test_journal_dialog_and_ignore_menu(window, world, monkeypatch):
+    from repo_sync.core import journal
+    from repo_sync.ui import main_window
+    monkeypatch.setattr(main_window, "warn", lambda *a: None)
+    write(world.mine, "debug.log", "x\n")
+    tab = select_repo(window).changes
+    assert tab.unstaged.count() == 1
+    tab.ignore("*.log")
+    assert [tab.unstaged.item(i).text() for i in range(tab.unstaged.count())] == ["[새 파일] .gitignore"]
+    window.run_repo_action(world.mine, "commit_push", "기록 남기기")
+    wait(lambda: "성공" in window.statusBar().currentMessage())
+    window.run_repo_action(world.mine, "push")
+    wait(lambda: len(journal.load()) == 2)
+    d = dialogs.JournalDialog(window, world.home)
+    assert d.tree.topLevelItemCount() == 2
+    row = d.tree.topLevelItem(1)
+    assert (row.text(1), row.text(2), row.text(3)) == ("mine", "커밋 + Push", "성공")
+    d.only_problems.setChecked(True)
+    assert d.tree.topLevelItemCount() == 0
+
+
+def test_automation_dialog_and_scheduled_sync(window, world, monkeypatch):
+    from datetime import timedelta
+    from repo_sync.core import journal, schedule
+    d = dialogs.AutomationDialog(window)
+    assert d.focus.isChecked() and d.remote.isChecked() and d.mode.currentData() == "off"
+    assert not d.sync_minutes.isEnabled() and not d.sync_time.isEnabled()
+    d.remote.setChecked(False)
+    d.mode.setCurrentIndex(d.mode.findData("interval"))
+    d.sync_minutes.setValue(30)
+    assert d.sync_minutes.isEnabled() and not d.remote_minutes.isEnabled()
+    d._save()
+    assert schedule.load() == schedule.Automation(True, 0, "interval", 30, "09:00")
+    # 간격이 차면 예약 동기화가 돌고, 그 전에는 아무것도 하지 않는다
+    window.automation = schedule.load()
+    start = window._sync_checked
+    remote_change(world, "r.txt", "r\n")
+    write(world.mine, "local.txt", "l\n")
+    window.automation_tick(start + timedelta(minutes=29))
+    assert not window._auto_syncing
+    window.automation_tick(start + timedelta(minutes=30))
+    assert window._auto_syncing
+    wait(lambda: "예약 동기화 끝" in window.statusBar().currentMessage())
+    assert (world.mine / "r.txt").exists() and g(world.remote, "log", "-1", "--format=%s", "main").startswith("auto commit")
+    assert journal.load()[0].auto and not window._auto_syncing
+    wait(lambda: top(window).text(1) == "최신")
+    # 원격 확인 간격: 켜 두면 새로 고침이 원격의 새 커밋을 반영한다
+    window.automation = schedule.Automation(remote_minutes=10)
+    g(world.other, "pull", "-q")
+    remote_change(world, "r2.txt", "r\n")
+    window.automation_tick(start + timedelta(minutes=41))  # 동기화(30분 시점)로부터 10분 뒤
+    wait(lambda: top(window).text(1) == "↓1")
+
+
+def test_refresh_reloads_panel_only_when_status_changed(window, world):
+    panel = select_repo(window)
+    before = panel.status
+    window.refresh()
+    wait(lambda: "저장소 1개" in window.statusBar().currentMessage())
+    assert panel.status is before  # 달라진 것이 없으면 오른쪽을 다시 읽지 않는다
+    write(world.mine, "new.txt", "n\n")
+    window.refresh()
+    wait(lambda: panel.sub.text() == "변경 1")
+
+
 def test_clone_dialog(window, world, monkeypatch):
     repos = [GH.RemoteRepo("me/remote", str(world.remote), "설명", False),
              GH.RemoteRepo("me/other", "git@github.com:me/other.git", "", True)]

@@ -657,3 +657,32 @@ def push_tag(repo: Path | str, name: str) -> None:
     if not r.ok:
         raise GitError(f"태그는 만들었지만 원격에 올리지 못했습니다: {r.message}")
 
+
+# ---------------------------------------------------------------- .gitignore
+
+def ignore_choices(path: str) -> list[tuple[str, str]]:
+    """새 파일 하나를 무시하는 방법들. (메뉴에 보일 글, .gitignore 에 적을 줄)"""
+    name = path.rsplit("/", 1)[-1]
+    out = [(f"이 파일 무시 ({path})", f"/{path}")]
+    if "." in name.strip("."):
+        ext = name.rsplit(".", 1)[1]
+        out.append((f"이 확장자 모두 무시 (*.{ext})", f"*.{ext}"))
+    if "/" in path:
+        folder = path.rsplit("/", 1)[0]
+        out.append((f"이 폴더 무시 ({folder}/)", f"/{folder}/"))
+    return out
+
+
+def add_ignore(repo: Path | str, pattern: str) -> None:
+    """저장소 맨 위의 .gitignore 에 한 줄을 더한다. 이미 있으면 두지 않는다."""
+    file = Path(repo) / ".gitignore"
+    try:
+        text = file.read_text(encoding="utf-8") if file.exists() else ""
+        if pattern in text.splitlines():
+            return
+        if text and not text.endswith("\n"):
+            text += "\n"
+        file.write_text(text + pattern + "\n", encoding="utf-8")
+    except OSError as e:
+        raise GitError(str(e)) from e
+

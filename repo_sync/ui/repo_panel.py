@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout, QHBox
 
 from ..core import git as G
 from ..core import github as GH
+from ..core import journal
 from ..core import sync as S
 from ..core.sync import Outcome
 from .common import TextView, button, label, run_async, warn
@@ -40,6 +41,8 @@ class ChangesTab(QWidget):
         self.staged = QListWidget()
         for w in (self.unstaged, self.staged):
             w.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        self.unstaged.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.unstaged.customContextMenuRequested.connect(self._ignore_menu)
         self.unstaged.itemSelectionChanged.connect(lambda: self._show(self.unstaged, self.staged))
         self.staged.itemSelectionChanged.connect(lambda: self._show(self.staged, self.unstaged))
 
@@ -146,6 +149,20 @@ class ChangesTab(QWidget):
 
     def _unstage(self, everything: bool) -> None:
         self._run(G.unstage, self._paths(self.staged, everything))
+
+    def _ignore_menu(self, pos) -> None:
+        """새 파일을 오른쪽 클릭하면 .gitignore 에 더하는 방법을 고르게 한다."""
+        item = self.unstaged.itemAt(pos)
+        change: G.FileChange | None = item.data(_DATA) if item else None
+        if change is None or change.code != "?":
+            return  # 이미 추적 중인 파일은 .gitignore 에 적어도 무시되지 않는다
+        menu = QMenu(self)
+        for text, pattern in G.ignore_choices(change.path):
+            menu.addAction(text).triggered.connect(lambda _checked=False, p=pattern: self.ignore(p))
+        menu.exec(self.unstaged.viewport().mapToGlobal(pos))
+
+    def ignore(self, pattern: str) -> None:
+        self._run(G.add_ignore, pattern)
 
     def _ask_discard(self) -> None:
         changes = [it.data(_DATA) for it in self.unstaged.selectedItems()]
@@ -1004,10 +1021,12 @@ class RepoPanel(QWidget):
         self.busy.setText(label)
         self.pull_btn.setEnabled(False)
         self.push_btn.setEnabled(False)
-        run_async(lambda: fn(repo), lambda r: self._network_done(repo, r),
-                  lambda msg: self._network_done(repo, S.SyncResult(repo, Outcome.FAILED, msg)))
+        name = "Pull" if fn is S.pull_repo else "Push"
+        run_async(lambda: fn(repo), lambda r: self._network_done(repo, r, name),
+                  lambda msg: self._network_done(repo, S.SyncResult(repo, Outcome.FAILED, msg), name))
 
-    def _network_done(self, repo: Path, result: S.SyncResult) -> None:
+    def _network_done(self, repo: Path, result: S.SyncResult, name: str) -> None:
+        journal.record(name, result)
         self.busy.setText("")
         self.pull_btn.setEnabled(True)
         self.push_btn.setEnabled(True)

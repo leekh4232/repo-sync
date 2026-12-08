@@ -2,21 +2,25 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QInputDialog, QLineEdit, QMainWindow,
-                               QSizePolicy, QSplitter, QVBoxLayout, QWidget)
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QInputDialog, QLineEdit, QMainWindow,
+                               QMessageBox, QSizePolicy, QSplitter, QVBoxLayout, QWidget)
 
 from .. import __version__
 from ..core import git as G
 from ..core import github as GH
+from ..core import journal
+from ..core import schedule
 from ..core import settings
 from ..core import ssh as SSH
 from ..core import sync as S
 from ..core.sync import Outcome
 from .common import button, label, run_async, warn
-from .dialogs import CloneDialog, ConflictDialog, CreateDialog, SshDialog, SyncDialog
+from .dialogs import (AutomationDialog, CloneDialog, ConflictDialog, CreateDialog, JournalDialog, SshDialog,
+                      SyncDialog)
 from .explorer import Explorer
 from .repo_panel import RepoPanel
 
@@ -38,6 +42,8 @@ class MainWindow(QMainWindow):
         head.addSpacing(6)
         head.addWidget(self.home_label, 1)
         for text, tip, slot, kind in (
+            ("작업 기록", "일괄 작업·저장소별 작업·예약 동기화의 결과 다시 보기", self.open_journal, ""),
+            ("자동화", "자동 새로 고침과 예약 동기화 설정", self.open_automation, ""),
             ("SSH 키", "SSH 키(인증서)를 만들거나 사용할 키를 지정", self.open_ssh, ""),
             ("홈 폴더 변경", "관리할 홈 폴더를 바꿈", self.choose_home, ""),
             ("새로 고침", "홈 폴더를 다시 훑고, 모든 저장소를 fetch 해 원격과의 앞섬·뒤처짐도 새로 계산",
@@ -77,6 +83,16 @@ class MainWindow(QMainWindow):
         self._apply_home()
         run_async(GH.availability, self._gh_checked)
 
+        # 자동화: 30초마다 할 일이 있는지 보고, 창이 다시 앞으로 오면 상태를 다시 읽는다
+        self.automation = schedule.load()
+        self._last_remote = self._sync_checked = self._last_focus_refresh = datetime.now()
+        self._auto_syncing = False
+        self._timer = QTimer(self)
+        self._timer.setInterval(30_000)
+        self._timer.timeout.connect(self.automation_tick)
+        self._timer.start()
+        QApplication.instance().applicationStateChanged.connect(self._app_state_changed)
+
     # ------------------------------------------------------------ 홈 폴더와 훑기
 
     def _apply_home(self) -> None:
@@ -115,6 +131,66 @@ class MainWindow(QMainWindow):
         self._show_summary()
         if self.panel.repo and self.panel.repo not in self.explorer.statuses:
             self.panel.set_repo(None)
+        elif self.panel.repo and self.explorer.statuses[self.panel.repo] != self.panel.status:
+            self.panel.reload()  # 보고 있는 저장소의 상태가 달라졌을 때만 오른쪽도 다시 읽는다
+
+    # ------------------------------------------------------------ 자동화
+
+    def _idle(self) -> bool:
+        """자동 작업을 끼워 넣어도 되는지. 대화 상자가 떠 있거나 예약 동기화 중이면 미룬다."""
+        return not self._auto_syncing and QApplication.activeModalWidget() is None
+
+    def _app_state_changed(self, state) -> None:
+        now = datetime.now()
+        if (state == Qt.ApplicationState.ApplicationActive and self.automation.refresh_on_focus
+                and self._idle() and (now - self._last_focus_refresh).total_seconds() >= 5):
+            self._last_focus_refresh = now
+            self.refresh()
+
+    def automation_tick(self, now: datetime | None = None) -> None:
+        now = now or datetime.now()
+        if not self._idle():
+            return  # 다음 틱에 다시 본다. 확인 시각을 옮기지 않으므로 예약을 놓치지 않는다
+        due = schedule.sync_due(self.automation, self._sync_checked, now)
+        self._sync_checked = now if self.automation.sync_mode != "interval" or due else self._sync_checked
+        if due:
+            self._last_remote = now  # 동기화가 fetch 까지 한다
+            self.run_scheduled_sync()
+        elif schedule.remote_due(self.automation, self._last_remote, now):
+            self._last_remote = now
+            self.refresh(fetch=True)
+
+    def run_scheduled_sync(self) -> None:
+        self._auto_syncing = True
+        self.statusBar().showMessage("예약 동기화를 하는 중…")
+        home = self.home
+        run_async(lambda: S.sync_all(home), self._scheduled_sync_done,
+                  lambda msg: self._scheduled_sync_done([], msg))
+
+    def _scheduled_sync_done(self, results: list[S.SyncResult], error: str = "") -> None:
+        self._auto_syncing = False
+        self.refresh()
+        counts = {o: sum(r.outcome is o for r in results) for o in Outcome}
+        summary = " · ".join(f"{o.value} {counts[o]}" for o in Outcome)
+        self.statusBar().showMessage(f"예약 동기화 끝 — {summary}")
+        if not (error or counts[Outcome.CONFLICT] or counts[Outcome.FAILED]):
+            return
+        QApplication.alert(self)
+        box = QMessageBox(QMessageBox.Icon.Warning, "예약 동기화",
+                          error or f"예약 동기화에서 손볼 저장소가 있습니다.\n{summary}", parent=self)
+        show = box.addButton("작업 기록 보기", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("닫기", QMessageBox.ButtonRole.RejectRole)
+        show.clicked.connect(self.open_journal)
+        box.setModal(False)  # 하던 일을 막지 않는다
+        box.show()
+
+    def open_journal(self) -> None:
+        JournalDialog(self, self.home).exec()
+
+    def open_automation(self) -> None:
+        if AutomationDialog(self).exec():
+            self.automation = schedule.load()
+            self._sync_checked = self._last_remote = datetime.now()
 
     def _show_summary(self) -> None:
         sts = list(self.explorer.statuses.values())
@@ -182,7 +258,12 @@ class MainWindow(QMainWindow):
                 return
         message = (message or "").strip()
         # 저장소 하나를 직접 고른 push 는 추적 브랜치가 없으면 origin 에 올리며 추적을 건다
-        job = (lambda: S.push_repo(repo)) if action == "push" else (lambda: S.run_action(repo, action, message))
+        def push():
+            result = S.push_repo(repo)
+            journal.record(name, result)
+            return result
+
+        job = push if action == "push" else (lambda: S.run_action(repo, action, message))
         self.statusBar().showMessage(f"{repo.name}: {name} 하는 중…")
         run_async(job, lambda r: self._repo_action_done(action, message, r),
                   lambda msg: self._repo_action_done(action, message, S.SyncResult(repo, Outcome.FAILED, msg)))

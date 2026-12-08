@@ -15,6 +15,7 @@ from datetime import datetime
 from enum import Enum
 from pathlib import Path
 
+from . import journal
 from .git import (NET_TIMEOUT, GitError, get_status, git, git_dir, git_run, in_progress,
                   is_binary, skip_reason)
 from .proc import run
@@ -326,18 +327,29 @@ ACTIONS = {
 }
 
 
-def run_action(repo: Path | str, action: str, message: str) -> SyncResult:
+def run_action(repo: Path | str, action: str, message: str, auto: bool = False) -> SyncResult:
+    """작업 하나를 하고 결과를 작업 기록에 남긴다. auto 는 예약 동기화가 부른 것."""
     if action == "sync":
-        return sync_repo(repo, message)
-    if action == "pull":
-        return pull_repo(repo)
-    if action == "commit":
-        return commit_repo(repo, message)
-    if action == "push":
-        return push_only(repo)
-    if action == "commit_push":
-        return commit_repo(repo, message, push=True)
-    raise ValueError(action)
+        result = sync_repo(repo, message)
+    elif action == "pull":
+        result = pull_repo(repo)
+    elif action == "commit":
+        result = commit_repo(repo, message)
+    elif action == "push":
+        result = push_only(repo)
+    elif action == "commit_push":
+        result = commit_repo(repo, message, push=True)
+    else:
+        raise ValueError(action)
+    journal.record(ACTIONS[action][0], result, auto)
+    return result
+
+
+def sync_all(home: Path | str) -> list[SyncResult]:
+    """홈 폴더의 모든 저장소를 동기화한다(예약 동기화). 커밋 메시지는 기본값을 쓴다."""
+    from .git import find_repos
+    message = default_commit_message()
+    return [run_action(repo, "sync", message, auto=True) for repo in find_repos(home)]
 
 
 def fetch_repo(repo: Path | str) -> None:

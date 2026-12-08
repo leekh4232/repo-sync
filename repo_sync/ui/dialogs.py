@@ -4,17 +4,19 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTime
 from PySide6.QtGui import QBrush
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QProgressBar,
-                               QPushButton, QRadioButton, QSplitter, QTreeWidget, QTreeWidgetItem,
-                               QVBoxLayout, QWidget)
+                               QPushButton, QRadioButton, QSpinBox, QSplitter, QTimeEdit, QTreeWidget,
+                               QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from ..core import create as C
 from ..core import git as G
 from ..core import github as GH
+from ..core import journal
+from ..core import schedule
 from ..core import ssh as SSH
 from ..core import sync as S
 from ..core.sync import Outcome
@@ -738,3 +740,136 @@ class CloneDialog(QDialog):
     def reject(self) -> None:  # 받는 도중에는 닫지 않는다
         if self.clone_btn.isEnabled():
             super().reject()
+
+
+class JournalDialog(QDialog):
+    """작업 기록: 일괄 작업·저장소별 작업·예약 동기화의 결과를 다시 본다."""
+
+    def __init__(self, parent, home: Path):
+        super().__init__(parent)
+        self.home = home
+        self.setWindowTitle("작업 기록")
+        self.resize(1000, 620)
+        self.only_problems = QCheckBox("실패·충돌·건너뜀만 보기")
+        self.only_problems.toggled.connect(lambda _on: self._fill())
+        self.count = label(name="muted")
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["시각", "저장소", "작업", "결과", "내용"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setUniformRowHeights(True)
+        for col, width in enumerate([150, 200, 210, 90]):
+            self.tree.setColumnWidth(col, width)
+        self.tree.setItemDelegateForColumn(3, BadgeDelegate(self.tree))
+        top = QHBoxLayout()
+        top.addWidget(self.only_problems)
+        top.addStretch()
+        top.addWidget(self.count)
+        bottom = QHBoxLayout()
+        bottom.addWidget(button("기록 지우기…", self._ask_clear))
+        bottom.addStretch()
+        bottom.addWidget(button("닫기", self.accept))
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.addLayout(top)
+        lay.addWidget(self.tree, 1)
+        lay.addLayout(bottom)
+        self._fill()
+
+    def _fill(self) -> None:
+        self.tree.clear()
+        colors = {o.value: c for o, c in _OUTCOME_COLOR.items()}
+        entries = journal.load()
+        if self.only_problems.isChecked():
+            entries = [e for e in entries if e.outcome != Outcome.SUCCESS.value]
+        for e in entries:
+            repo = Path(e.repo)
+            name = str(repo.relative_to(self.home)) if self.home in repo.parents else e.repo
+            action = f"{e.action} (예약)" if e.auto else e.action
+            item = QTreeWidgetItem([e.time, name, action, e.outcome, e.detail])
+            item.setData(3, BADGES, [(e.outcome, colors.get(e.outcome, GRAY))])
+            item.setToolTip(1, e.repo)
+            item.setToolTip(4, e.detail)
+            self.tree.addTopLevelItem(item)
+        self.count.setText(f"{len(entries)}건 · 이 컴퓨터에서 한 작업만 기록됩니다")
+
+    def _ask_clear(self) -> None:
+        if QMessageBox.question(self, "기록 지우기", "작업 기록을 모두 지웁니다. 되살릴 수 없습니다."
+                                ) == QMessageBox.StandardButton.Yes:
+            journal.clear()
+            self._fill()
+
+
+class AutomationDialog(QDialog):
+    """자동화 설정: 자동 새로 고침과 예약 동기화."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("자동화")
+        self.setMinimumWidth(560)
+        a = schedule.load()
+        self.focus = QCheckBox("창이 다시 앞으로 올 때 저장소 상태를 다시 읽기")
+        self.focus.setChecked(a.refresh_on_focus)
+        self.remote = QCheckBox("일정 간격마다 원격도 확인하기 (fetch)")
+        self.remote.setChecked(a.remote_minutes > 0)
+        self.remote_minutes = self._minutes(a.remote_minutes or schedule.Automation().remote_minutes)
+        self.mode = QComboBox()
+        for key, text in schedule.SYNC_MODES.items():
+            self.mode.addItem(text, key)
+        self.mode.setCurrentIndex(self.mode.findData(a.sync_mode))
+        self.sync_minutes = self._minutes(a.sync_minutes)
+        self.sync_time = QTimeEdit(QTime.fromString(a.sync_time, "HH:mm"))
+        self.sync_time.setDisplayFormat("HH:mm")
+        for w in (self.remote, self.mode):
+            (w.toggled if w is self.remote else w.currentIndexChanged).connect(lambda *_: self._sync_enabled())
+
+        refresh = QGroupBox("자동 새로 고침")
+        rl = QFormLayout(refresh)
+        rl.addRow(self.focus)
+        rl.addRow(self.remote, self.remote_minutes)
+        sync = QGroupBox("예약 동기화")
+        sl = QFormLayout(sync)
+        sl.addRow("실행", self.mode)
+        sl.addRow("간격", self.sync_minutes)
+        sl.addRow("시각", self.sync_time)
+        note = label("모든 저장소를 pull → 커밋 → push 합니다. 커밋 메시지는 자동으로 붙습니다. "
+                     "프로그램이 켜져 있을 때만 동작하고, 충돌·실패가 있으면 알려 줍니다. "
+                     "결과는 「작업 기록」에 남습니다.", "muted")
+        note.setWordWrap(True)
+        sl.addRow(note)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(button("취소", self.reject))
+        row.addWidget(button("저장", self._save, "primary"))
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(12)
+        lay.addWidget(refresh)
+        lay.addWidget(sync)
+        lay.addLayout(row)
+        self._sync_enabled()
+
+    @staticmethod
+    def _minutes(value: int) -> QSpinBox:
+        box = QSpinBox()
+        box.setRange(1, 24 * 60)
+        box.setSuffix(" 분")
+        box.setValue(value)
+        return box
+
+    def _sync_enabled(self) -> None:
+        self.remote_minutes.setEnabled(self.remote.isChecked())
+        self.sync_minutes.setEnabled(self.mode.currentData() == "interval")
+        self.sync_time.setEnabled(self.mode.currentData() == "daily")
+
+    def value(self) -> schedule.Automation:
+        return schedule.Automation(
+            refresh_on_focus=self.focus.isChecked(),
+            remote_minutes=self.remote_minutes.value() if self.remote.isChecked() else 0,
+            sync_mode=self.mode.currentData(),
+            sync_minutes=self.sync_minutes.value(),
+            sync_time=self.sync_time.time().toString("HH:mm"))
+
+    def _save(self) -> None:
+        schedule.save(self.value())
+        self.accept()
+
