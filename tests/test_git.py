@@ -335,6 +335,18 @@ def test_create_and_push_tag(world):
         G.create_tag(world.mine, " ", sha)
     G.push_tag(world.mine, "v1.0")
     assert g(world.remote, "tag", "--list") == "v1.0"
+    assert sorted(G.tags(world.mine)) == ["v1.0", "v1.1"] and sorted(G.tags(world.mine, sha)) == ["v1.0", "v1.1"]
+    commit(world.mine, "t.txt", "t\n", "next")
+    assert G.tags(world.mine, "HEAD") == []
+    G.delete_tag(world.mine, "v1.1", remote=True)  # 원격에 없던 태그도 문제없이 지운다
+    assert G.tags(world.mine) == ["v1.0"] and g(world.remote, "tag", "--list") == "v1.0"
+    G.delete_tag(world.mine, "v1.0")  # 이 컴퓨터에서만
+    assert G.tags(world.mine) == [] and g(world.remote, "tag", "--list") == "v1.0"
+    G.create_tag(world.mine, "v1.0", sha)
+    G.delete_tag(world.mine, "v1.0", remote=True)
+    assert G.tags(world.mine) == [] and g(world.remote, "tag", "--list") == ""
+    with pytest.raises(G.GitError):
+        G.delete_tag(world.mine, "없는-태그")
 
 
 def test_open_outside_commands(tmp_path):

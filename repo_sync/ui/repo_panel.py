@@ -328,6 +328,7 @@ class HistoryTab(QWidget):
         actions.addWidget(self.more)
         actions.addStretch()
         actions.addWidget(button("고른 커밋에 태그 붙이기…", self._ask_tag))
+        actions.addWidget(button("태그 삭제…", self._ask_delete_tag))
         actions.addWidget(self.revert_btn)
         tl.addWidget(self.commits)
         tl.addLayout(actions)
@@ -388,6 +389,39 @@ class HistoryTab(QWidget):
         if push:
             repo = self.repo
             run_async(lambda: G.push_tag(repo, name.strip()), None, lambda msg: warn(self, "태그 올리기", msg))
+
+    def _ask_delete_tag(self) -> None:
+        names = G.tags(self.repo)
+        if not names:
+            warn(self, "태그 삭제", "이 저장소에는 태그가 없습니다.")
+            return
+        item = self.commits.currentItem()
+        here = G.tags(self.repo, item.data(0, _DATA)) if item else []  # 고른 커밋의 태그를 먼저 보여 준다
+        name, ok = QInputDialog.getItem(self, "태그 삭제", "지울 태그", names,
+                                        names.index(here[0]) if here else 0, False)
+        if not ok:
+            return
+        box = QMessageBox(QMessageBox.Icon.Question, "태그 삭제", f"태그 {name} 을(를) 지웁니다.", parent=self)
+        box.setInformativeText("원격에서도 지우면 GitHub 와 다른 컴퓨터에서 받을 때도 사라집니다. "
+                               "이미 다른 컴퓨터가 받아 둔 태그는 그 컴퓨터에 남습니다.")
+        both = box.addButton("원격에서도 삭제", QMessageBox.ButtonRole.DestructiveRole)
+        local = box.addButton("이 컴퓨터에서만 삭제", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("취소", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() in (both, local):
+            self.delete_tag(name, remote=box.clickedButton() is both)
+
+    def delete_tag(self, name: str, remote: bool = False) -> None:
+        repo = self.repo
+        if remote:  # 원격에 접속하므로 화면을 멈추지 않게 따로 돌린다
+            run_async(lambda: G.delete_tag(repo, name, remote=True), lambda _r: self.changed.emit(),
+                      lambda msg: (warn(self, "태그 삭제", msg), self.changed.emit()))
+            return
+        try:
+            G.delete_tag(repo, name)
+        except G.GitError as e:
+            warn(self, "태그 삭제", str(e))
+        self.changed.emit()
 
     def _ask_revert(self) -> None:
         item = self.commits.currentItem()

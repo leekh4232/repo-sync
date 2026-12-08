@@ -652,6 +652,22 @@ def create_tag(repo: Path | str, name: str, sha: str, message: str = "") -> None
     git(repo, "tag", *(["-a", "-m", message.strip()] if message.strip() else []), name, sha)
 
 
+def tags(repo: Path | str, at: str | None = None) -> list[str]:
+    """태그 이름들, 최근에 만든 것이 먼저. at 을 주면 그 커밋에 붙은 태그만."""
+    args = ["--points-at", at] if at else []
+    return git(repo, "tag", "--sort=-creatordate", *args).split()
+
+
+def delete_tag(repo: Path | str, name: str, remote: bool = False) -> None:
+    """태그를 지운다. remote 가 참이면 원격(origin)에서도 지운다. 원격에 없던 태그는 문제 삼지 않는다."""
+    git(repo, "tag", "-d", name)
+    if not remote:
+        return
+    r = git_run(repo, "push", "-q", "origin", "--delete", f"refs/tags/{name}", timeout=NET_TIMEOUT)
+    if not r.ok and "remote ref does not exist" not in r.message:
+        raise GitError(f"이 컴퓨터에서는 지웠지만 원격에서 지우지 못했습니다: {r.message}")
+
+
 def push_tag(repo: Path | str, name: str) -> None:
     r = git_run(repo, "push", "-q", "origin", f"refs/tags/{name}", timeout=NET_TIMEOUT)
     if not r.ok:

@@ -471,6 +471,8 @@ def test_branch_merge_delete_and_tag(window, world, monkeypatch):
     panel.history.add_tag("v0.9", push=True)
     wait(lambda: g(world.remote, "tag", "--list") == "v0.9")
     assert "v0.9" in panel.history.commits.topLevelItem(0).text(1)
+    panel.history.delete_tag("v0.9", remote=True)
+    wait(lambda: g(world.remote, "tag", "--list") == "" and "v0.9" not in panel.history.commits.topLevelItem(0).text(1))
 
 
 def test_journal_dialog_and_ignore_menu(window, world, monkeypatch):
