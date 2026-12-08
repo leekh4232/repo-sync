@@ -40,8 +40,8 @@ class MainWindow(QMainWindow):
         for text, tip, slot, kind in (
             ("SSH 키", "SSH 키(인증서)를 만들거나 사용할 키를 지정", self.open_ssh, ""),
             ("홈 폴더 변경", "관리할 홈 폴더를 바꿈", self.choose_home, ""),
-            ("원격 확인", "모든 저장소를 fetch 해 앞섬·뒤처짐을 새로 계산", lambda: self.refresh(fetch=True), ""),
-            ("새로 고침", "홈 폴더를 다시 훑어 상태를 읽음", self.refresh, ""),
+            ("새로 고침", "홈 폴더를 다시 훑고, 모든 저장소를 fetch 해 원격과의 앞섬·뒤처짐도 새로 계산",
+             lambda: self.refresh(fetch=True), ""),
             ("↓  클론", "원격 저장소를 홈 폴더로 받기", self.open_clone, ""),
             ("＋  새 저장소", "홈 폴더에 새 저장소 만들기", self.open_create, ""),
             ("⟳  일괄 작업", "모든(또는 체크한) 저장소를 동기화·pull·커밋·push", self.open_sync, "primary"),
@@ -96,7 +96,7 @@ class MainWindow(QMainWindow):
         home = self.home
         self._scan_id += 1
         scan_id = self._scan_id
-        self.statusBar().showMessage("원격을 확인하는 중…" if fetch else "저장소를 훑는 중…")
+        self.statusBar().showMessage("저장소를 훑고 원격을 확인하는 중…" if fetch else "저장소를 훑는 중…")
 
         def work():
             repos = G.find_repos(home)

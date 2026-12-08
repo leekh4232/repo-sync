@@ -54,6 +54,17 @@ def test_scan_shows_repo_and_status(window, world):
     assert "변경 있음 1" in window.statusBar().currentMessage()
 
 
+def test_refresh_button_also_checks_remote(window, world):
+    from PySide6.QtWidgets import QPushButton
+    texts = [b.text() for b in window.findChildren(QPushButton)]
+    assert "원격 확인" not in texts
+    remote_change(world, "r.txt", "r\n")
+    write(world.mine, "new.txt", "n\n")
+    next(b for b in window.centralWidget().findChildren(QPushButton) if b.text() == "새로 고침"
+         and b.parent() is window.centralWidget()).click()
+    wait(lambda: top(window).text(1) == "변경 1  ↓1")
+
+
 def test_navigate_like_file_explorer(window, world):
     commit(world.mine, "docs/guide.md", "# guide\n", "안내서 추가")
     commit(world.mine, "docs/guide.md", "# guide\n\n둘째 줄\n", "안내서 보강")
