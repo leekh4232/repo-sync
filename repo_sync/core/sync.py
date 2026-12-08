@@ -1,0 +1,356 @@
+"""동기화(pull → 커밋 → push)와 충돌 처리.
+
+충돌은 자동으로 풀지 않는다. 병합이 충돌로 멈추면 그 상태로 두고 CONFLICT 를 돌려준다.
+pull 전 HEAD 는 .git 안의 상태 파일에 적어 두어, 앱을 껐다 켜도 되돌릴 수 있다.
+"""
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import platform
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+from pathlib import Path
+
+from .git import (NET_TIMEOUT, GitError, get_status, git, git_dir, git_run, in_progress,
+                  is_binary, skip_reason)
+from .proc import run
+
+STATE_FILE = "repo-sync-state.json"
+
+# 자동 커밋(git add -A)에 휩쓸려 올라가면 안 되는 새 파일 이름
+_SECRET_PATTERNS = [".env", ".env.*", "credentials.json", "token.json", "*.pem",
+                    "id_rsa", "id_ed25519", "*.p12", "*.pfx"]
+_SECRET_ALLOWED = [".env.example", ".env.sample", ".env.template"]
+
+
+class Outcome(Enum):
+    SUCCESS = "성공"
+    SKIPPED = "건너뜀"
+    FAILED = "실패"
+    CONFLICT = "충돌"
+
+
+@dataclass
+class SyncResult:
+    path: Path
+    outcome: Outcome
+    detail: str = ""
+    steps: list[str] = field(default_factory=list)
+    conflicts: list[str] = field(default_factory=list)
+
+
+def machine_name() -> str:
+    if sys.platform == "darwin":
+        r = run(["scutil", "--get", "ComputerName"], timeout=5)
+        if r.ok and r.text.strip():
+            return r.text.strip()
+    name = os.environ.get("COMPUTERNAME") or platform.node() or "unknown"
+    return name.removesuffix(".local")
+
+
+def default_commit_message(now: datetime | None = None) -> str:
+    now = now or datetime.now()
+    return f"auto commit {now:%Y-%m-%d %H:%M} ({machine_name()})"
+
+
+# ---------------------------------------------------------------- 상태 파일
+
+def _state_path(repo: Path | str) -> Path:
+    return git_dir(repo) / STATE_FILE
+
+
+def load_state(repo: Path | str) -> dict | None:
+    try:
+        return json.loads(_state_path(repo).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _save_state(repo: Path | str, state: dict) -> None:
+    _state_path(repo).write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+
+
+def _clear_state(repo: Path | str) -> None:
+    _state_path(repo).unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------- 작은 도구
+
+def head_sha(repo: Path | str) -> str:
+    return git(repo, "rev-parse", "HEAD").strip()
+
+
+def _count(repo: Path | str, rng: str) -> int:
+    return int(git(repo, "rev-list", "--count", rng).strip())
+
+
+def unmerged_files(repo: Path | str) -> list[str]:
+    out = git(repo, "diff", "--name-only", "--diff-filter=U", "-z")
+    return [f for f in out.split("\0") if f]
+
+
+def secret_candidates(untracked: list[str]) -> list[str]:
+    """새 파일 중 비밀 파일로 보이는 것."""
+    hits = []
+    for f in untracked:
+        name = f.rsplit("/", 1)[-1]
+        if name in _SECRET_ALLOWED:
+            continue
+        if any(fnmatch.fnmatch(name, p) for p in _SECRET_PATTERNS):
+            hits.append(f)
+    return hits
+
+
+def stale_submodules(repo: Path | str) -> list[str]:
+    """저장소에 기록된 커밋보다 뒤처진 서브모듈 폴더.
+
+    그대로 git add -A 하면 포인터를 과거로 되돌리는 커밋이 만들어진다.
+    """
+    stale = []
+    for line in git(repo, "ls-files", "-s", "-z").split("\0"):
+        if not line.startswith("160000 "):
+            continue
+        meta, path = line.split("\t", 1)
+        recorded = meta.split()[1]
+        sub = Path(repo) / path
+        if not (sub / ".git").exists():
+            continue
+        r = git_run(sub, "rev-parse", "HEAD")
+        if not r.ok or r.text.strip() == recorded:
+            continue
+        if git_run(sub, "merge-base", "--is-ancestor", "HEAD", recorded).ok:
+            stale.append(path)
+    return stale
+
+
+def commit_all(repo: Path | str, message: str) -> bool:
+    """변경을 모두 커밋한다. 커밋할 것이 없었으면 False."""
+    stale = stale_submodules(repo)
+    git(repo, "add", "-A")
+    if stale:
+        git_run(repo, "reset", "-q", "--", *stale)
+    if git_run(repo, "diff", "--cached", "--quiet").ok:
+        return False
+    git(repo, "commit", "-q", "-m", message)
+    return True
+
+
+# ---------------------------------------------------------------- pull
+
+def _merge_upstream(repo: Path | str) -> tuple[str, str]:
+    """추적 브랜치를 병합한다. ('ok' | 'conflict' | 'refused', 메시지)"""
+    r = git_run(repo, "merge", "--no-edit", "@{u}", timeout=NET_TIMEOUT)
+    if r.ok:
+        return "ok", ""
+    if in_progress(repo) == "merge":
+        return "conflict", r.message
+    return "refused", r.message  # 커밋 안 된 변경과 겹쳐 git 이 병합을 시작하지 않음
+
+
+def _pull(repo: Path, message: str | None, steps: list[str]) -> SyncResult | None:
+    """fetch 가 끝난 저장소에 원격 변경을 병합한다. 문제없이 끝나면 None.
+
+    message 가 있으면, 커밋 안 된 변경이 원격 변경과 겹쳐 병합이 거부될 때
+    그 변경을 먼저 커밋한 뒤 다시 병합한다.
+    """
+    state = {"pre_head": head_sha(repo), "auto_commit": False, "files": [], "choices": {}}
+    kind, msg = _merge_upstream(repo)
+    if kind == "refused" and message is not None and commit_all(repo, message):
+        state["auto_commit"] = True
+        steps.append("커밋")
+        kind, msg = _merge_upstream(repo)
+    if kind == "ok":
+        steps.append("pull")
+        return None
+    if kind == "conflict":
+        state["files"] = unmerged_files(repo)
+        _save_state(repo, state)
+        return SyncResult(repo, Outcome.CONFLICT, f"충돌 파일 {len(state['files'])}개",
+                          steps, state["files"])
+    if state["auto_commit"]:
+        git(repo, "reset", "--mixed", "-q", state["pre_head"])
+        steps.remove("커밋")
+    return SyncResult(repo, Outcome.FAILED, f"pull 실패: {msg}", steps)
+
+
+def _commit_and_push(repo: Path, message: str | None, steps: list[str]) -> SyncResult:
+    if message is not None and commit_all(repo, message):
+        steps.append("커밋")
+    if _count(repo, "@{u}..HEAD") > 0:
+        r = git_run(repo, "push", "-q", timeout=NET_TIMEOUT)
+        if not r.ok:
+            return SyncResult(repo, Outcome.FAILED, f"push 실패: {r.message}", steps)
+        steps.append("push")
+    return SyncResult(repo, Outcome.SUCCESS, " → ".join(steps) or "변경 없음", steps)
+
+
+def sync_repo(repo: Path | str, message: str) -> SyncResult:
+    """저장소 하나를 pull → 커밋 → push 한다."""
+    repo = Path(repo)
+    steps: list[str] = []
+    try:
+        st = get_status(repo)
+        if st.error:
+            return SyncResult(repo, Outcome.FAILED, st.error)
+        reason = skip_reason(st)
+        if reason:
+            return SyncResult(repo, Outcome.SKIPPED, reason)
+        secrets = secret_candidates(st.untracked)
+        if secrets:
+            return SyncResult(repo, Outcome.SKIPPED,
+                              "비밀 파일로 보이는 새 파일이 있어 자동 커밋하지 않음: " + ", ".join(secrets))
+        r = git_run(repo, "fetch", "-q", timeout=NET_TIMEOUT)
+        if not r.ok:
+            return SyncResult(repo, Outcome.FAILED, f"fetch 실패: {r.message}")
+        if _count(repo, "HEAD..@{u}") > 0:
+            stopped = _pull(repo, message, steps)
+            if stopped:
+                return stopped
+        return _commit_and_push(repo, message, steps)
+    except GitError as e:
+        return SyncResult(repo, Outcome.FAILED, str(e), steps)
+
+
+def pull_repo(repo: Path | str) -> SyncResult:
+    """pull 만 한다. 커밋 안 된 변경은 건드리지 않는다."""
+    repo = Path(repo)
+    steps: list[str] = []
+    try:
+        reason = skip_reason(get_status(repo))
+        if reason:
+            return SyncResult(repo, Outcome.SKIPPED, reason)
+        r = git_run(repo, "fetch", "-q", timeout=NET_TIMEOUT)
+        if not r.ok:
+            return SyncResult(repo, Outcome.FAILED, f"fetch 실패: {r.message}")
+        if _count(repo, "HEAD..@{u}") > 0:
+            stopped = _pull(repo, None, steps)
+            if stopped:
+                return stopped
+        return SyncResult(repo, Outcome.SUCCESS, "pull 완료" if steps else "이미 최신", steps)
+    except GitError as e:
+        return SyncResult(repo, Outcome.FAILED, str(e), steps)
+
+
+def push_repo(repo: Path | str) -> SyncResult:
+    """push 한다. 추적 브랜치가 없으면 origin 에 같은 이름으로 올리고 추적을 건다."""
+    repo = Path(repo)
+    st = get_status(repo)
+    if st.branch is None:
+        return SyncResult(repo, Outcome.SKIPPED, "분리된 HEAD")
+    args = ["push", "-q"] if st.upstream else ["push", "-q", "-u", "origin", st.branch]
+    r = git_run(repo, *args, timeout=NET_TIMEOUT)
+    if not r.ok:
+        return SyncResult(repo, Outcome.FAILED, f"push 실패: {r.message}")
+    return SyncResult(repo, Outcome.SUCCESS, "push 완료", ["push"])
+
+
+def fetch_repo(repo: Path | str) -> None:
+    git_run(repo, "fetch", "-q", timeout=NET_TIMEOUT)
+
+
+# ---------------------------------------------------------------- 충돌 처리
+
+@dataclass
+class ConflictFile:
+    path: str
+    resolved: bool
+    choice: str | None  # ours / theirs / manual
+
+
+def conflict_files(repo: Path | str) -> list[ConflictFile]:
+    """충돌이 났던 파일 전부. 이미 고른 파일도 다시 고를 수 있게 남겨 둔다."""
+    state = load_state(repo) or {}
+    open_now = unmerged_files(repo)
+    names = list(dict.fromkeys(list(state.get("files", [])) + open_now))
+    choices = state.get("choices", {})
+    return [ConflictFile(n, n not in open_now, choices.get(n)) for n in names]
+
+
+def read_side(repo: Path | str, file: str, side: str) -> bytes | None:
+    """충돌 파일의 한쪽 내용. ours=내 것, theirs=원격 것, result=작업 폴더. 그쪽에 파일이 없으면 None."""
+    if side == "result":
+        try:
+            return (Path(repo) / file).read_bytes()
+        except OSError:
+            return None
+    ref = "HEAD" if side == "ours" else "MERGE_HEAD"
+    r = git_run(repo, "show", f"{ref}:{file}")
+    return r.out if r.ok else None
+
+
+def _remember_choice(repo: Path | str, file: str, choice: str) -> None:
+    state = load_state(repo) or {"files": [], "choices": {}}
+    state.setdefault("choices", {})[file] = choice
+    if file not in state.setdefault("files", []):
+        state["files"].append(file)
+    _save_state(repo, state)
+
+
+def resolve_with(repo: Path | str, file: str, side: str) -> None:
+    """충돌 파일을 한쪽(ours / theirs) 것으로 정한다. 그쪽에서 지운 파일이면 지운다."""
+    ref = "HEAD" if side == "ours" else "MERGE_HEAD"
+    if git_run(repo, "cat-file", "-e", f"{ref}:{file}").ok:
+        git(repo, "checkout", ref, "--", file)
+    else:
+        git(repo, "rm", "-q", "-f", "--ignore-unmatch", "--", file)
+    _remember_choice(repo, file, side)
+
+
+def resolve_manual(repo: Path | str, file: str, text: str) -> None:
+    """직접 고친 내용으로 저장하고 해결된 것으로 표시한다."""
+    target = Path(repo) / file
+    old = read_side(repo, file, "result") or b""
+    if b"\r\n" in old:
+        text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(text.encode("utf-8"))
+    git(repo, "add", "--", file)
+    _remember_choice(repo, file, "manual")
+
+
+def decode_for_view(data: bytes | None) -> tuple[str, bool]:
+    """(보여 줄 글, 편집 가능 여부)"""
+    if data is None:
+        return "(이쪽에는 파일이 없음 — 삭제됨)", False
+    if is_binary(data):
+        return "(바이너리 파일)", False
+    return data.decode("utf-8", errors="replace"), True
+
+
+def continue_after_conflict(repo: Path | str, message: str | None, push: bool = True) -> SyncResult:
+    """충돌을 다 고른 뒤 병합을 마무리한다.
+
+    message 가 있으면 남은 변경도 커밋하고, push 가 참이면 push 까지 한다.
+    """
+    repo = Path(repo)
+    steps = ["pull(충돌 해결)"]
+    try:
+        left = unmerged_files(repo)
+        if left:
+            return SyncResult(repo, Outcome.CONFLICT, f"아직 고르지 않은 충돌 파일 {len(left)}개",
+                              conflicts=left)
+        if in_progress(repo) == "merge":
+            git(repo, "commit", "-q", "--no-edit")
+        _clear_state(repo)
+        if not push:
+            return SyncResult(repo, Outcome.SUCCESS, "병합 완료", steps)
+        return _commit_and_push(repo, message, steps)
+    except GitError as e:
+        return SyncResult(repo, Outcome.FAILED, str(e), steps)
+
+
+def abort_sync(repo: Path | str) -> None:
+    """충돌로 멈춘 pull 을 취소하고 pull 전 상태로 돌아간다."""
+    state = load_state(repo)
+    if in_progress(repo) == "merge":
+        git(repo, "merge", "--abort")
+    if state and state.get("auto_commit"):
+        # pull 전에 앱이 만든 자동 커밋을 풀어 변경을 커밋 전 상태로 돌려놓는다
+        parent = git_run(repo, "rev-parse", "HEAD^")
+        if parent.ok and parent.text.strip() == state["pre_head"]:
+            git(repo, "reset", "--mixed", "-q", state["pre_head"])
+    _clear_state(repo)

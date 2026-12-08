@@ -1,0 +1,69 @@
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+
+@pytest.fixture(autouse=True)
+def git_env(tmp_path_factory, monkeypatch):
+    """사용자의 git 설정에 기대지 않게 한다."""
+    cfg = tmp_path_factory.mktemp("cfg") / "gitconfig"
+    cfg.write_text(
+        "[user]\n\tname = 테스트\n\temail = test@example.com\n"
+        "[init]\n\tdefaultBranch = main\n"
+        "[core]\n\tautocrlf = false\n"
+        "[protocol \"file\"]\n\tallow = always\n"
+        "[commit]\n\tgpgsign = false\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("REPO_SYNC_CONFIG_DIR", str(tmp_path_factory.mktemp("appcfg")))
+
+
+def g(repo, *args):
+    r = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, encoding="utf-8")
+    assert r.returncode == 0, f"git {args}: {r.stderr}{r.stdout}"
+    return r.stdout.strip()
+
+
+def write(repo, name, text):
+    p = Path(repo) / name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(text.encode("utf-8"))
+
+
+def commit(repo, name, text, msg="c"):
+    write(repo, name, text)
+    g(repo, "add", "-A")
+    g(repo, "commit", "-q", "-m", msg)
+
+
+@pytest.fixture
+def world(tmp_path):
+    """원격(bare) 하나와 그것을 받은 저장소 둘. mine 이 앱이 다루는 쪽, other 는 다른 컴퓨터 역할."""
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+    home = tmp_path / "home"
+    home.mkdir()
+    mine = home / "mine"
+    g(tmp_path, "clone", "-q", str(remote), str(mine))
+    commit(mine, "a.txt", "one\n", "first")
+    g(mine, "push", "-q", "-u", "origin", "main")
+    other = tmp_path / "other"
+    g(tmp_path, "clone", "-q", str(remote), str(other))
+
+    class W:
+        pass
+
+    w = W()
+    w.remote, w.home, w.mine, w.other, w.tmp = remote, home, mine, other, tmp_path
+    return w
+
+
+def remote_change(w, name, text, msg="remote change"):
+    commit(w.other, name, text, msg)
+    g(w.other, "push", "-q")

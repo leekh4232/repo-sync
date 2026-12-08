@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "repo-sync"
+version = "0.1.0"
+description = "Windows·Mac 공용 git 저장소 관리 GUI (PySide6)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["PySide6-Essentials>=6.6"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pyinstaller>=6.6"]
+
+[project.gui-scripts]
+repo-sync = "repo_sync.app:main"
+
+[tool.setuptools.packages.find]
+include = ["repo_sync*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

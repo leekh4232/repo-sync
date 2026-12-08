@@ -1,0 +1,152 @@
+import json
+
+import pytest
+from conftest import g
+
+from repo_sync.core import create as C
+from repo_sync.core import github as GH
+from repo_sync.core.git import GitError, get_status
+from repo_sync.core.proc import Result
+
+
+class FakeGh:
+    """gh 호출을 기록하고 정해 둔 응답을 돌려준다. 실제 GitHub 에는 닿지 않는다."""
+
+    def __init__(self, monkeypatch):
+        self.calls = []
+        self.pages = None  # None 이면 Pages 꺼짐
+        self.fail = None
+        monkeypatch.setattr(GH, "_gh", self)
+
+    def __call__(self, args, cwd=None, input=None):
+        self.calls.append((args, cwd, json.loads(input) if input else None))
+        if self.fail:
+            return Result(1, b"", self.fail)
+        if args[0] == "api":
+            method = args[2]
+            if method == "GET":
+                if self.pages is None:
+                    return Result(1, b'{"message":"Not Found"}', "gh: Not Found (HTTP 404)")
+                return Result(0, json.dumps(self.pages).encode(), "")
+            if method in ("POST", "PUT"):
+                body = json.loads(input)
+                self.pages = {"html_url": "https://me.github.io/site/", "status": "building",
+                              "build_type": body["build_type"], "source": body.get("source")}
+                return Result(0, b"{}", "")
+            if method == "DELETE":
+                self.pages = None
+                return Result(0, b"", "")
+        if args[:2] == ["repo", "create"]:
+            return Result(0, b"https://github.com/me/" + args[2].encode() + b"\n", "")
+        return Result(0, b"", "")
+
+
+@pytest.mark.parametrize("url,slug", [
+    ("git@github.com:leekh4232/repo-sync.git", "leekh4232/repo-sync"),
+    ("https://github.com/leekh4232/repo-sync.git\n", "leekh4232/repo-sync"),
+    ("https://github.com/leekh4232/repo-sync", "leekh4232/repo-sync"),
+    ("ssh://git@github.com/owner/my.repo.git", "owner/my.repo"),
+    ("https://gitlab.com/a/b.git", None),
+    ("/local/path/remote.git", None),
+])
+def test_parse_remote(url, slug):
+    assert GH.parse_remote(url) == slug
+
+
+def test_repo_slug(world):
+    assert GH.repo_slug(world.mine) is None
+    g(world.mine, "remote", "set-url", "origin", "git@github.com:me/site.git")
+    assert GH.repo_slug(world.mine) == "me/site"
+
+
+def test_availability_without_gh(monkeypatch):
+    monkeypatch.setattr(GH.shutil, "which", lambda *a, **k: None)
+    ok, why = GH.availability()
+    assert not ok and "설치" in why
+
+
+def test_availability_not_logged_in(monkeypatch):
+    monkeypatch.setattr(GH.shutil, "which", lambda *a, **k: "/usr/bin/gh")
+    fake = FakeGh(monkeypatch)
+    assert GH.availability() == (True, "")
+    fake.fail = "You are not logged into any GitHub hosts."
+    ok, why = GH.availability()
+    assert not ok and "gh auth login" in why
+
+
+def test_pages_off_then_enable_branch(monkeypatch):
+    fake = FakeGh(monkeypatch)
+    assert GH.pages_get("me/site").enabled is False
+    info = GH.pages_apply("me/site", "legacy", "main", "/docs")
+    post = [c for c in fake.calls if c[0][2] == "POST"][0]
+    assert post[0][-3:] == ["repos/me/site/pages", "--input", "-"]
+    assert post[2] == {"build_type": "legacy", "source": {"branch": "main", "path": "/docs"}}
+    assert (info.enabled, info.url, info.branch, info.path) == (True, "https://me.github.io/site/", "main", "/docs")
+
+
+def test_pages_update_uses_put_and_workflow(monkeypatch):
+    fake = FakeGh(monkeypatch)
+    fake.pages = {"html_url": "u", "build_type": "legacy", "source": {"branch": "main", "path": "/"}}
+    info = GH.pages_apply("me/site", "workflow")
+    put = [c for c in fake.calls if c[0][2] == "PUT"][0]
+    assert put[2] == {"build_type": "workflow"}
+    assert info.build_type == "workflow"
+
+
+def test_pages_disable(monkeypatch):
+    fake = FakeGh(monkeypatch)
+    fake.pages = {"html_url": "u", "build_type": "workflow", "source": None}
+    GH.pages_disable("me/site")
+    assert fake.calls[-1][0][2] == "DELETE" and GH.pages_get("me/site").enabled is False
+    GH.pages_disable("me/site")  # 이미 꺼져 있어도 오류가 아니다
+
+
+def test_pages_validation_and_errors(monkeypatch):
+    fake = FakeGh(monkeypatch)
+    with pytest.raises(GH.GitHubError):
+        GH.pages_apply("me/site", "legacy", "main", "/src")
+    with pytest.raises(GH.GitHubError):
+        GH.pages_apply("me/site", "legacy", "", "/")
+    fake.fail = "gh: Your current plan does not support GitHub Pages for this repository. (HTTP 422)"
+    with pytest.raises(GH.GitHubError, match="plan"):
+        GH.pages_get("me/site")
+
+
+def test_create_local(tmp_path):
+    path, committed = C.create_local(tmp_path, "새 저장소", readme=True, gitignore=True, description="설명")
+    assert committed and (path / ".git").is_dir()
+    assert (path / "README.md").read_text(encoding="utf-8") == "# 새 저장소\n\n설명\n"
+    assert ".env" in (path / ".gitignore").read_text(encoding="utf-8")
+    st = get_status(path)
+    assert st.branch == "main" and st.has_commits and not st.dirty
+    with pytest.raises(GitError):
+        C.create_local(tmp_path, "새 저장소", True, True)
+    with pytest.raises(GitError):
+        C.create_local(tmp_path, "a/b", True, True)
+
+
+def test_create_empty_repo_has_no_commit(tmp_path):
+    path, committed = C.create_local(tmp_path, "empty", readme=False, gitignore=False)
+    assert not committed and get_status(path).has_commits is False
+
+
+def test_create_with_github(tmp_path, monkeypatch):
+    fake = FakeGh(monkeypatch)
+    path, url = C.create_repo(tmp_path, "site", True, False, on_github=True, description="내 사이트", private=False)
+    args, cwd, _ = fake.calls[-1]
+    assert args == ["repo", "create", "site", "--public", "--source", ".", "--remote", "origin",
+                    "--description", "내 사이트", "--push"]
+    assert cwd == str(path) and url == "https://github.com/me/site"
+
+
+def test_create_with_github_private_without_commit(tmp_path, monkeypatch):
+    fake = FakeGh(monkeypatch)
+    C.create_repo(tmp_path, "local-name", False, False, on_github=True, github_name="gh-name")
+    args = fake.calls[-1][0]
+    assert args[2:4] == ["gh-name", "--private"] and "--push" not in args
+
+
+def test_create_without_github_never_calls_gh(tmp_path, monkeypatch):
+    fake = FakeGh(monkeypatch)
+    C.create_repo(tmp_path, "plain", True, True)
+    assert fake.calls == []

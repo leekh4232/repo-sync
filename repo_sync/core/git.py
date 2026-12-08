@@ -1,0 +1,379 @@
+"""git 명령 래퍼: 저장소 찾기, 상태 판정, 히스토리, 스테이지, 브랜치."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .proc import Result, run
+
+NET_TIMEOUT = 300  # fetch·pull·push 처럼 네트워크를 쓰는 명령
+LOCAL_TIMEOUT = 60
+
+_GIT_ENV = {
+    "GIT_TERMINAL_PROMPT": "0",  # 비밀번호를 물으며 멈춰 서지 않게
+    "GIT_EDITOR": "true",
+    "GIT_MERGE_AUTOEDIT": "no",
+    "GIT_OPTIONAL_LOCKS": "0",
+}
+
+# 훑을 때 들어가지 않는 폴더. 저장소가 있을 곳이 아니고 파일 수만 많다.
+_SCAN_SKIP = {"node_modules", "venv", "__pycache__", "site-packages"}
+
+
+class GitError(Exception):
+    pass
+
+
+def git_run(repo: Path | str, *args: str, input: bytes | None = None,
+            timeout: float = LOCAL_TIMEOUT) -> Result:
+    return run(["git", "-c", "core.quotepath=false", *args], cwd=str(repo),
+               input=input, timeout=timeout, env=_GIT_ENV)
+
+
+def git(repo: Path | str, *args: str, input: bytes | None = None,
+        timeout: float = LOCAL_TIMEOUT) -> str:
+    r = git_run(repo, *args, input=input, timeout=timeout)
+    if not r.ok:
+        raise GitError(r.message)
+    return r.text
+
+
+# ---------------------------------------------------------------- 저장소 찾기
+
+def find_repos(home: Path | str) -> list[Path]:
+    """홈 폴더 아래의 git 저장소를 모두 찾는다. 저장소 안쪽과 숨김 폴더는 들어가지 않는다."""
+    found: list[Path] = []
+
+    def walk(folder: Path) -> None:
+        try:
+            entries = sorted(os.scandir(folder), key=lambda e: e.name.lower())
+        except OSError:
+            return
+        for e in entries:
+            if e.name.startswith(".") or e.name in _SCAN_SKIP:
+                continue
+            try:
+                if not e.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            path = Path(e.path)
+            if (path / ".git").exists():
+                found.append(path)
+            else:
+                walk(path)
+
+    walk(Path(home))
+    return found
+
+
+def repo_of(path: Path, repos: list[Path]) -> Path | None:
+    """path 가 들어 있는 저장소(가장 안쪽 것)."""
+    best = None
+    for r in repos:
+        if path == r or r in path.parents:
+            if best is None or len(r.parts) > len(best.parts):
+                best = r
+    return best
+
+
+# ---------------------------------------------------------------- 상태
+
+@dataclass
+class FileChange:
+    path: str
+    code: str  # M 수정, A 추가, D 삭제, R 이름 변경, ? 새 파일, U 충돌
+    orig: str | None = None
+
+
+@dataclass
+class RepoStatus:
+    path: Path
+    branch: str | None = None  # None 이면 분리된 HEAD
+    upstream: str | None = None  # 원격에 실제로 있는 추적 브랜치
+    ahead: int = 0
+    behind: int = 0
+    has_commits: bool = True
+    staged: list[FileChange] = field(default_factory=list)
+    unstaged: list[FileChange] = field(default_factory=list)  # 새 파일 포함
+    conflicted: list[str] = field(default_factory=list)
+    in_progress: str | None = None  # merge / rebase / cherry-pick / revert
+    error: str | None = None
+
+    @property
+    def untracked(self) -> list[str]:
+        return [c.path for c in self.unstaged if c.code == "?"]
+
+    @property
+    def dirty(self) -> bool:
+        return bool(self.staged or self.unstaged or self.conflicted)
+
+    @property
+    def change_count(self) -> int:
+        return len({c.path for c in self.staged + self.unstaged} | set(self.conflicted))
+
+
+_IN_PROGRESS_LABEL = {
+    "merge": "병합 진행 중",
+    "rebase": "리베이스 진행 중",
+    "cherry-pick": "체리픽 진행 중",
+    "revert": "되돌리기(revert) 진행 중",
+}
+
+
+def git_dir(repo: Path | str) -> Path:
+    return Path(git(repo, "rev-parse", "--absolute-git-dir").strip())
+
+
+def in_progress(repo: Path | str) -> str | None:
+    gd = git_dir(repo)
+    if (gd / "MERGE_HEAD").exists():
+        return "merge"
+    if (gd / "rebase-merge").exists() or (gd / "rebase-apply").exists():
+        return "rebase"
+    if (gd / "CHERRY_PICK_HEAD").exists():
+        return "cherry-pick"
+    if (gd / "REVERT_HEAD").exists():
+        return "revert"
+    return None
+
+
+def parse_status(repo: Path, text: str) -> RepoStatus:
+    """`git status --porcelain=v2 --branch -z` 출력을 읽는다."""
+    st = RepoStatus(path=repo)
+    tokens = text.split("\0")
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        i += 1
+        if not t:
+            continue
+        if t.startswith("# branch.oid "):
+            st.has_commits = t.split(" ", 2)[2] != "(initial)"
+        elif t.startswith("# branch.head "):
+            name = t.split(" ", 2)[2]
+            st.branch = None if name == "(detached)" else name
+        elif t.startswith("# branch.ab "):
+            # 원격에 추적 브랜치가 실제로 있을 때만 나오는 줄
+            _, _, a, b = t.split(" ")
+            st.ahead, st.behind = int(a), -int(b)
+        elif t.startswith("# branch.upstream "):
+            st.upstream = t.split(" ", 2)[2]
+        elif t[0] in "12":
+            if t[0] == "1":
+                parts = t.split(" ", 8)
+                path, orig = parts[8], None
+            else:
+                parts = t.split(" ", 9)
+                path, orig = parts[9], tokens[i]
+                i += 1
+            x, y = parts[1][0], parts[1][1]
+            if x != ".":
+                st.staged.append(FileChange(path, x, orig))
+            if y != ".":
+                st.unstaged.append(FileChange(path, y))
+        elif t[0] == "u":
+            st.conflicted.append(t.split(" ", 10)[10])
+        elif t[0] == "?":
+            st.unstaged.append(FileChange(t[2:], "?"))
+    if "# branch.ab " not in text:
+        st.upstream = None  # 설정만 있고 원격 브랜치가 없으면 추적 브랜치 없음으로 본다
+    return st
+
+
+def get_status(repo: Path | str) -> RepoStatus:
+    repo = Path(repo)
+    try:
+        text = git(repo, "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all")
+        st = parse_status(repo, text)
+        st.in_progress = in_progress(repo)
+        return st
+    except GitError as e:
+        return RepoStatus(path=repo, error=str(e))
+
+
+def skip_reason(st: RepoStatus) -> str | None:
+    """일괄 동기화에서 이 저장소를 건너뛸 이유. 없으면 None."""
+    if st.in_progress:
+        return _IN_PROGRESS_LABEL[st.in_progress]
+    if st.branch is None:
+        return "분리된 HEAD"
+    if st.upstream is None:
+        return "추적 브랜치 없음"
+    return None
+
+
+def status_text(st: RepoStatus) -> str:
+    """트리에 보여 줄 한 줄 상태."""
+    if st.error:
+        return "읽기 실패"
+    parts = []
+    if st.conflicted:
+        parts.append(f"충돌 {len(st.conflicted)}")
+    elif st.in_progress:
+        parts.append(_IN_PROGRESS_LABEL[st.in_progress])
+    if st.change_count and not st.conflicted:
+        parts.append(f"변경 {st.change_count}")
+    if st.ahead:
+        parts.append(f"↑{st.ahead}")
+    if st.behind:
+        parts.append(f"↓{st.behind}")
+    if st.branch is None:
+        parts.append("분리된 HEAD")
+    elif st.upstream is None:
+        parts.append("추적 없음")
+    return "  ".join(parts) or "최신"
+
+
+# ---------------------------------------------------------------- 히스토리
+
+@dataclass
+class Commit:
+    graph: str
+    sha: str
+    short: str
+    subject: str
+    author: str
+    date: str
+    refs: str
+
+
+def log(repo: Path | str, limit: int = 300, skip: int = 0) -> list[Commit]:
+    fmt = "%x1f".join(["", "%H", "%h", "%s", "%an", "%ad", "%D"])
+    r = git_run(repo, "log", "--graph", "--date-order", "--branches", "--remotes", "--tags", "HEAD",
+                f"--max-count={limit}", f"--skip={skip}",
+                "--date=format:%Y-%m-%d %H:%M", f"--pretty=format:{fmt}")
+    if not r.ok:
+        return []  # 커밋이 하나도 없는 저장소
+    commits = []
+    for line in r.text.splitlines():
+        if "\x1f" not in line:
+            continue  # 그래프의 연결선만 있는 줄
+        graph, sha, short, subject, author, date, refs = line.split("\x1f")
+        commits.append(Commit(graph.rstrip(), sha, short, subject, author, date, refs))
+    return commits
+
+
+def _parents(repo: Path | str, sha: str) -> list[str]:
+    return git(repo, "rev-list", "--parents", "-n", "1", sha).split()[1:]
+
+
+def _parse_name_status(text: str) -> list[FileChange]:
+    tokens = [t for t in text.split("\0") if t]
+    out, i = [], 0
+    while i < len(tokens):
+        code = tokens[i][0]
+        if code in "RC":
+            out.append(FileChange(tokens[i + 2], code, tokens[i + 1]))
+            i += 3
+        else:
+            out.append(FileChange(tokens[i + 1], code))
+            i += 2
+    return out
+
+
+def commit_files(repo: Path | str, sha: str) -> list[FileChange]:
+    """커밋에서 바뀐 파일. 병합 커밋은 첫 번째 부모와 비교한다."""
+    parents = _parents(repo, sha)
+    if parents:
+        text = git(repo, "diff", "--name-status", "-z", parents[0], sha)
+    else:
+        text = git(repo, "diff-tree", "--root", "-r", "--no-commit-id", "--name-status", "-z", sha)
+    return _parse_name_status(text)
+
+
+def commit_diff(repo: Path | str, sha: str, file: str | None = None) -> str:
+    tail = ["--", file] if file else []
+    parents = _parents(repo, sha)
+    if parents:
+        return git(repo, "diff", parents[0], sha, *tail)
+    return git(repo, "show", "--format=", sha, *tail)
+
+
+# ---------------------------------------------------------------- 변경 파일
+
+def is_binary(data: bytes) -> bool:
+    return b"\0" in data[:8000]
+
+
+def working_diff(repo: Path | str, file: str, staged: bool, untracked: bool = False) -> str:
+    if untracked:
+        try:
+            data = (Path(repo) / file).read_bytes()
+        except OSError as e:
+            return str(e)
+        if is_binary(data):
+            return "(바이너리 파일)"
+        return "".join("+" + line for line in data.decode("utf-8", errors="replace").splitlines(True))
+    args = ["diff", "--cached"] if staged else ["diff"]
+    return git(repo, *args, "--", file)
+
+
+def has_head(repo: Path | str) -> bool:
+    return git_run(repo, "rev-parse", "--verify", "-q", "HEAD").ok
+
+
+def stage(repo: Path | str, files: list[str]) -> None:
+    if files:
+        git(repo, "add", "-A", "--", *files)
+
+
+def unstage(repo: Path | str, files: list[str]) -> None:
+    if not files:
+        return
+    if has_head(repo):
+        git(repo, "reset", "-q", "HEAD", "--", *files)
+    else:
+        git(repo, "rm", "--cached", "-q", "-r", "--", *files)
+
+
+def commit(repo: Path | str, message: str) -> None:
+    if not message.strip():
+        raise GitError("커밋 메시지를 입력하세요")
+    git(repo, "commit", "-q", "-m", message)
+
+
+# ---------------------------------------------------------------- 브랜치
+
+@dataclass
+class Branch:
+    name: str
+    remote: bool
+    current: bool
+    upstream: str
+    short: str
+    subject: str
+
+
+def branches(repo: Path | str) -> list[Branch]:
+    fmt = "%1f".join(["%(refname)", "%(refname:short)", "%(HEAD)", "%(upstream:short)",
+                      "%(objectname:short)", "%(subject)"])
+    out = []
+    for line in git(repo, "for-each-ref", f"--format={fmt}", "refs/heads", "refs/remotes").splitlines():
+        ref, name, head, upstream, short, subject = line.split("\x1f")
+        if ref.startswith("refs/remotes/") and ref.endswith("/HEAD"):
+            continue
+        out.append(Branch(name, ref.startswith("refs/remotes/"), head == "*", upstream, short, subject))
+    return out
+
+
+def switch_branch(repo: Path | str, branch: Branch) -> None:
+    if not branch.remote:
+        git(repo, "switch", branch.name)
+        return
+    local = branch.name.split("/", 1)[1]
+    if any(b.name == local and not b.remote for b in branches(repo)):
+        git(repo, "switch", local)
+    else:
+        git(repo, "switch", "--track", branch.name)
+
+
+def create_branch(repo: Path | str, name: str, switch: bool = True) -> None:
+    name = name.strip()
+    if not name:
+        raise GitError("브랜치 이름을 입력하세요")
+    if switch:
+        git(repo, "switch", "-c", name)
+    else:
+        git(repo, "branch", name)

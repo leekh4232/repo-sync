@@ -1,0 +1,247 @@
+import subprocess
+from datetime import datetime
+
+from conftest import commit, g, remote_change, write
+
+from repo_sync.core import git as G
+from repo_sync.core import sync as S
+from repo_sync.core.sync import Outcome
+
+MSG = "auto commit test"
+
+
+def subjects(repo, ref="HEAD"):
+    return g(repo, "log", "--format=%s", ref).splitlines()
+
+
+def test_default_message_format():
+    msg = S.default_commit_message(datetime(2026, 12, 8, 9, 5))
+    assert msg.startswith("auto commit 2026-12-08 09:05 (") and msg.endswith(")")
+    assert S.machine_name() in msg and not S.machine_name().endswith(".local")
+
+
+def test_nothing_to_do(world):
+    r = S.sync_repo(world.mine, MSG)
+    assert (r.outcome, r.detail, r.steps) == (Outcome.SUCCESS, "변경 없음", [])
+
+
+def test_pull_commit_push_order(world):
+    """원격 변경과 겹치지 않는 로컬 변경: pull → 커밋 → push 순서."""
+    remote_change(world, "r.txt", "r\n", "remote")
+    write(world.mine, "local.txt", "l\n")
+    r = S.sync_repo(world.mine, MSG)
+    assert r.outcome is Outcome.SUCCESS and r.steps == ["pull", "커밋", "push"]
+    assert r.detail == "pull → 커밋 → push"
+    # 자동 커밋이 pull 로 받은 커밋 위에 올라가 있고, 원격에도 올라갔다
+    assert subjects(world.mine)[:2] == [MSG, "remote"]
+    g(world.other, "pull", "-q")
+    assert (world.other / "local.txt").read_text() == "l\n"
+    assert not G.get_status(world.mine).dirty
+
+
+def test_commit_only_and_push(world):
+    write(world.mine, "a.txt", "edit\n")
+    r = S.sync_repo(world.mine, MSG)
+    assert r.steps == ["커밋", "push"]
+    assert subjects(world.remote, "main")[0] == MSG
+
+
+def test_pull_only(world):
+    remote_change(world, "r.txt", "r\n")
+    r = S.sync_repo(world.mine, MSG)
+    assert r.steps == ["pull"] and (world.mine / "r.txt").exists()
+
+
+def test_push_only_existing_commit(world):
+    commit(world.mine, "b.txt", "b\n", "mine")
+    assert S.sync_repo(world.mine, MSG).steps == ["push"]
+
+
+def test_skips(world):
+    g(world.mine, "switch", "-q", "-c", "feature")
+    write(world.mine, "x.txt", "x\n")
+    r = S.sync_repo(world.mine, MSG)
+    assert (r.outcome, r.detail) == (Outcome.SKIPPED, "추적 브랜치 없음")
+    assert G.get_status(world.mine).untracked == ["x.txt"]  # 손대지 않음
+    g(world.mine, "switch", "-q", "--detach")
+    assert S.sync_repo(world.mine, MSG).detail == "분리된 HEAD"
+
+
+def test_skip_rebase_in_progress(world):
+    remote_change(world, "a.txt", "theirs\n")
+    commit(world.mine, "a.txt", "mine\n")
+    g(world.mine, "fetch", "-q")
+    subprocess.run(["git", "rebase", "origin/main"], cwd=world.mine, capture_output=True)
+    r = S.sync_repo(world.mine, MSG)
+    assert (r.outcome, r.detail) == (Outcome.SKIPPED, "리베이스 진행 중")
+
+
+def test_skip_secret_file(world):
+    write(world.mine, "conf/.env", "KEY=1\n")
+    write(world.mine, ".env.example", "KEY=\n")
+    r = S.sync_repo(world.mine, MSG)
+    assert r.outcome is Outcome.SKIPPED and "conf/.env" in r.detail and ".env.example" not in r.detail
+    assert subjects(world.mine) == ["first"]
+
+
+def test_fetch_failure(world):
+    g(world.mine, "remote", "set-url", "origin", str(world.tmp / "nowhere.git"))
+    r = S.sync_repo(world.mine, MSG)
+    assert r.outcome is Outcome.FAILED and r.detail.startswith("fetch 실패")
+
+
+def test_push_failure_is_reported(world):
+    commit(world.mine, "b.txt", "b\n", "mine")
+    hook = world.remote / "hooks" / "pre-receive"
+    hook.write_bytes(b"#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    r = S.sync_repo(world.mine, MSG)
+    assert r.outcome is Outcome.FAILED and r.detail.startswith("push 실패")
+
+
+def make_conflict(world):
+    remote_change(world, "a.txt", "theirs\n", "remote edit")
+    commit(world.mine, "a.txt", "mine\n", "my edit")
+
+
+def test_conflict_stops_without_auto_resolve(world):
+    make_conflict(world)
+    pre = S.head_sha(world.mine)
+    r = S.sync_repo(world.mine, MSG)
+    assert r.outcome is Outcome.CONFLICT and r.conflicts == ["a.txt"]
+    assert G.get_status(world.mine).in_progress == "merge"
+    assert subjects(world.remote, "main")[0] == "remote edit"  # push 하지 않음
+    # 멈춘 저장소는 다음 동기화에서 건너뛴다
+    assert S.sync_repo(world.mine, MSG).detail == "병합 진행 중"
+    files = S.conflict_files(world.mine)
+    assert [(f.path, f.resolved) for f in files] == [("a.txt", False)]
+    assert S.read_side(world.mine, "a.txt", "ours") == b"mine\n"
+    assert S.read_side(world.mine, "a.txt", "theirs") == b"theirs\n"
+    assert b"<<<<<<<" in S.read_side(world.mine, "a.txt", "result")
+
+    S.abort_sync(world.mine)
+    assert S.head_sha(world.mine) == pre
+    st = G.get_status(world.mine)
+    assert st.in_progress is None and not st.dirty
+    assert (world.mine / "a.txt").read_text() == "mine\n"
+    assert S.load_state(world.mine) is None
+
+
+def test_conflict_resolve_ours_then_continue(world):
+    make_conflict(world)
+    S.sync_repo(world.mine, MSG)
+    # 아직 안 골랐으면 마무리되지 않는다
+    assert S.continue_after_conflict(world.mine, MSG).outcome is Outcome.CONFLICT
+    S.resolve_with(world.mine, "a.txt", "ours")
+    f = S.conflict_files(world.mine)[0]
+    assert (f.resolved, f.choice) == (True, "ours")
+    # 고른 뒤에도 양쪽 내용을 다시 볼 수 있고 바꿔 고를 수 있다
+    assert S.read_side(world.mine, "a.txt", "theirs") == b"theirs\n"
+    S.resolve_with(world.mine, "a.txt", "theirs")
+    assert (world.mine / "a.txt").read_text() == "theirs\n"
+    S.resolve_with(world.mine, "a.txt", "ours")
+    r = S.continue_after_conflict(world.mine, MSG)
+    assert r.outcome is Outcome.SUCCESS and r.steps == ["pull(충돌 해결)", "push"]
+    assert (world.mine / "a.txt").read_text() == "mine\n"
+    g(world.other, "pull", "-q")
+    assert (world.other / "a.txt").read_text() == "mine\n"
+    assert S.load_state(world.mine) is None and G.get_status(world.mine).in_progress is None
+
+
+def test_conflict_resolve_manual(world):
+    make_conflict(world)
+    S.sync_repo(world.mine, MSG)
+    S.resolve_manual(world.mine, "a.txt", "both\n")
+    assert S.conflict_files(world.mine)[0].choice == "manual"
+    assert S.continue_after_conflict(world.mine, MSG).outcome is Outcome.SUCCESS
+    assert g(world.remote, "show", "main:a.txt") == "both"
+
+
+def test_conflict_with_uncommitted_change_commits_first_and_can_roll_back(world):
+    """커밋 안 된 변경이 원격 변경과 겹치면 먼저 커밋해 충돌로 보여 주고, 취소하면 커밋 전으로 돌아간다."""
+    remote_change(world, "a.txt", "theirs\n", "remote edit")
+    write(world.mine, "a.txt", "mine uncommitted\n")
+    write(world.mine, "extra.txt", "e\n")
+    pre = S.head_sha(world.mine)
+    r = S.sync_repo(world.mine, MSG)
+    assert r.outcome is Outcome.CONFLICT and r.steps == ["커밋"]
+    S.abort_sync(world.mine)
+    assert S.head_sha(world.mine) == pre
+    assert (world.mine / "a.txt").read_text() == "mine uncommitted\n"
+    st = G.get_status(world.mine)
+    assert sorted(c.path for c in st.unstaged) == ["a.txt", "extra.txt"] and st.in_progress is None
+
+
+def test_conflict_keeps_unrelated_uncommitted_change(world):
+    """충돌과 상관없는 커밋 안 된 변경은 취소해도 그대로 남고, 이어가면 함께 커밋된다."""
+    make_conflict(world)
+    write(world.mine, "note.txt", "note\n")
+    assert S.sync_repo(world.mine, MSG).outcome is Outcome.CONFLICT
+    S.abort_sync(world.mine)
+    assert (world.mine / "note.txt").read_text() == "note\n"
+    assert S.sync_repo(world.mine, MSG).outcome is Outcome.CONFLICT
+    S.resolve_with(world.mine, "a.txt", "theirs")
+    r = S.continue_after_conflict(world.mine, MSG)
+    assert r.steps == ["pull(충돌 해결)", "커밋", "push"]
+    assert g(world.remote, "show", "main:note.txt") == "note"
+
+
+def test_conflict_delete_vs_modify(world):
+    g(world.other, "rm", "-q", "a.txt")
+    g(world.other, "commit", "-q", "-m", "remote delete")
+    g(world.other, "push", "-q")
+    commit(world.mine, "a.txt", "mine\n", "my edit")
+    assert S.sync_repo(world.mine, MSG).outcome is Outcome.CONFLICT
+    assert S.read_side(world.mine, "a.txt", "theirs") is None
+    assert S.decode_for_view(None)[1] is False
+    S.resolve_with(world.mine, "a.txt", "theirs")
+    assert not (world.mine / "a.txt").exists()
+    assert S.continue_after_conflict(world.mine, MSG).outcome is Outcome.SUCCESS
+
+
+def test_pull_repo_does_not_commit_local_changes(world):
+    remote_change(world, "r.txt", "r\n")
+    write(world.mine, "local.txt", "l\n")
+    r = S.pull_repo(world.mine)
+    assert r.outcome is Outcome.SUCCESS and G.get_status(world.mine).untracked == ["local.txt"]
+    assert S.pull_repo(world.mine).detail == "이미 최신"
+
+
+def test_pull_repo_refused_by_overlapping_change(world):
+    remote_change(world, "a.txt", "theirs\n")
+    write(world.mine, "a.txt", "mine uncommitted\n")
+    r = S.pull_repo(world.mine)
+    assert r.outcome is Outcome.FAILED and r.detail.startswith("pull 실패")
+    assert (world.mine / "a.txt").read_text() == "mine uncommitted\n"
+
+
+def test_pull_conflict_then_merge_only(world):
+    make_conflict(world)
+    assert S.pull_repo(world.mine).outcome is Outcome.CONFLICT
+    S.resolve_with(world.mine, "a.txt", "ours")
+    r = S.continue_after_conflict(world.mine, None, push=False)
+    assert r.outcome is Outcome.SUCCESS and G.get_status(world.mine).ahead == 2
+
+
+def test_push_repo_sets_upstream(world):
+    g(world.mine, "switch", "-q", "-c", "feature")
+    commit(world.mine, "f.txt", "f\n")
+    assert S.push_repo(world.mine).outcome is Outcome.SUCCESS
+    assert G.get_status(world.mine).upstream == "origin/feature"
+
+
+def test_stale_submodule_pointer_is_not_committed(world):
+    """서브모듈 폴더가 기록된 커밋보다 뒤처져 있으면 포인터를 과거로 되돌리는 커밋을 만들지 않는다."""
+    lib = world.tmp / "lib"
+    subprocess.run(["git", "init", "-q", str(lib)], check=True)
+    commit(lib, "l.txt", "1\n", "lib1")
+    commit(lib, "l.txt", "2\n", "lib2")
+    g(world.mine, "submodule", "add", "-q", str(lib), "lib")
+    g(world.mine, "commit", "-q", "-m", "add lib")
+    recorded = g(world.mine, "rev-parse", "HEAD:lib")
+    g(world.mine / "lib", "checkout", "-q", "HEAD~1")
+    write(world.mine, "a.txt", "edit\n")
+    assert S.stale_submodules(world.mine) == ["lib"]
+    assert S.sync_repo(world.mine, MSG).outcome is Outcome.SUCCESS
+    assert g(world.mine, "rev-parse", "HEAD:lib") == recorded
+    assert g(world.mine, "show", "HEAD:a.txt") == "edit"
