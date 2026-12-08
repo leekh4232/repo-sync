@@ -59,7 +59,8 @@ class ChangesTab(QWidget):
         lists = QSplitter(Qt.Orientation.Horizontal)
         lists.addWidget(column("변경된 파일", self.unstaged,
                                ("스테이지 →", lambda: self._stage(False)),
-                               ("모두 스테이지", lambda: self._stage(True))))
+                               ("모두 스테이지", lambda: self._stage(True)),
+                               ("변경 버리기…", self._ask_discard)))
         lists.addWidget(column("스테이지된 파일 (커밋 대상)", self.staged,
                                ("← 언스테이지", lambda: self._unstage(False)),
                                ("모두 언스테이지", lambda: self._unstage(True))))
@@ -71,19 +72,35 @@ class ChangesTab(QWidget):
 
         self.message = QLineEdit(placeholderText="커밋 메시지")
         self.message.returnPressed.connect(self._commit)
+        self.amend = QCheckBox("직전 커밋 고치기")
+        self.amend.setToolTip("새 커밋을 만들지 않고 방금 만든 커밋의 메시지를 고치거나 스테이지한 파일을 더합니다. "
+                              "이미 push 한 커밋은 고칠 수 없습니다.")
+        self.amend.toggled.connect(self._amend_toggled)
         commit_btn = button("커밋", self._commit)
         commit_push_btn = button("커밋 + Push", lambda: self._commit(push=True), "primary")
         row = QHBoxLayout()
         row.addWidget(self.message)
+        row.addWidget(self.amend)
         row.addWidget(commit_btn)
         row.addWidget(commit_push_btn)
 
+        self.stash_list_btn = button("보관 목록", self.open_stashes)
+        stash = QHBoxLayout()
+        stash.addStretch()
+        stash.addWidget(label("작업 중인 변경을 잠시 치워 두기", "muted"))
+        stash.addWidget(button("임시 보관…", self._ask_stash))
+        stash.addWidget(self.stash_list_btn)
+
         lay = QVBoxLayout(self)
+        lay.addLayout(stash)
         lay.addWidget(split)
         lay.addLayout(row)
 
     def load(self, repo: Path, st: G.RepoStatus) -> None:
+        if repo != self.repo:
+            self.amend.setChecked(False)
         self.repo = repo
+        self.stash_list_btn.setText(f"보관 목록 ({len(G.stash_list(repo))})")
         for view, changes in ((self.unstaged, st.unstaged), (self.staged, st.staged)):
             view.blockSignals(True)
             view.clear()
@@ -130,19 +147,141 @@ class ChangesTab(QWidget):
     def _unstage(self, everything: bool) -> None:
         self._run(G.unstage, self._paths(self.staged, everything))
 
+    def _ask_discard(self) -> None:
+        changes = [it.data(_DATA) for it in self.unstaged.selectedItems()]
+        if not changes:
+            warn(self, "변경 버리기", "버릴 파일을 「변경된 파일」에서 먼저 고르세요.")
+            return
+        new = [c for c in changes if c.code == "?"]
+        old = [c for c in changes if c.code != "?"]
+        yes = QMessageBox.StandardButton.Yes
+        if old and QMessageBox.question(
+                self, "변경 버리기",
+                f"고른 파일 {len(old)}개의 스테이지하지 않은 변경을 버립니다.\n버린 변경은 되살릴 수 없습니다.") != yes:
+            return
+        names = "\n".join(c.path for c in new[:10]) + ("\n…" if len(new) > 10 else "")
+        if new and QMessageBox.question(
+                self, "새 파일 삭제",
+                f"새 파일 {len(new)}개는 버리면 파일 자체가 삭제됩니다. 삭제할까요?\n\n{names}") != yes:
+            new = []
+        self.discard(old + new)
+
+    def discard(self, changes: list[G.FileChange]) -> None:
+        if changes:
+            self._run(G.discard, changes)
+
+    def _ask_stash(self) -> None:
+        text, ok = QInputDialog.getText(self, "임시 보관", "보관 이름 (비워 두어도 됩니다)")
+        if ok:
+            self.stash(text)
+
+    def stash(self, message: str = "") -> None:
+        self._run(G.stash_save, message)
+
+    def open_stashes(self) -> None:
+        StashDialog(self, self.repo).exec()
+        self.changed.emit()
+
+    def _amend_toggled(self, on: bool) -> None:
+        if not on:
+            return
+        try:
+            G.ensure_amendable(self.repo)
+            self.message.setText(G.last_message(self.repo).split("\n", 1)[0])
+        except G.GitError as e:
+            warn(self, "직전 커밋 고치기", str(e))
+            self.amend.setChecked(False)
+
     def _commit(self, push: bool = False) -> None:
-        if self.staged.count() == 0:
+        amend = self.amend.isChecked()
+        if not amend and self.staged.count() == 0:
             warn(self, "커밋", "스테이지된 파일이 없습니다. 커밋할 파일을 먼저 스테이지하세요.")
             return
         try:
-            G.commit(self.repo, self.message.text())
+            (G.amend if amend else G.commit)(self.repo, self.message.text())
             self.message.clear()
+            self.amend.setChecked(False)
         except G.GitError as e:
             warn(self, "커밋 실패", str(e))
             push = False
         self.changed.emit()
         if push:
             self.pushRequested.emit()
+
+
+class StashDialog(QDialog):
+    """임시 보관(stash) 목록: 내용 보기, 꺼내기, 삭제."""
+
+    def __init__(self, parent, repo: Path):
+        super().__init__(parent)
+        self.repo = repo
+        self.setWindowTitle(f"{repo.name} — 임시 보관 목록")
+        self.resize(900, 600)
+        self.list = QListWidget()
+        self.list.currentItemChanged.connect(lambda *_: self._show())
+        self.diff = TextView(diff=True)
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.addWidget(self.list)
+        split.addWidget(self.diff)
+        split.setSizes([300, 600])
+        self.pop_btn = button("꺼내기", self.pop, "primary")
+        self.pop_btn.setToolTip("보관한 변경을 작업 폴더에 다시 적용하고 목록에서 지웁니다")
+        self.drop_btn = button("삭제…", self._ask_drop)
+        row = QHBoxLayout()
+        row.addWidget(self.pop_btn)
+        row.addWidget(self.drop_btn)
+        row.addStretch()
+        row.addWidget(button("닫기", self.accept))
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.addWidget(split)
+        lay.addLayout(row)
+        self._fill()
+
+    def _fill(self) -> None:
+        self.list.clear()
+        self.diff.clear()
+        for s in G.stash_list(self.repo):
+            item = QListWidgetItem(f"{s.date}  {s.message}")
+            item.setData(_DATA, s.ref)
+            self.list.addItem(item)
+        self.pop_btn.setEnabled(self.list.count() > 0)
+        self.drop_btn.setEnabled(self.list.count() > 0)
+        if self.list.count():
+            self.list.setCurrentRow(0)
+        else:
+            self.diff.setPlainText("보관한 변경이 없습니다.")
+
+    def _ref(self) -> str | None:
+        item = self.list.currentItem()
+        return item.data(_DATA) if item else None
+
+    def _show(self) -> None:
+        if self._ref():
+            self.diff.setPlainText(G.stash_diff(self.repo, self._ref()))
+
+    def pop(self) -> None:
+        if self._ref() is None:
+            return
+        try:
+            G.stash_pop(self.repo, self._ref())
+        except G.GitError as e:
+            warn(self, "꺼내기", str(e))
+        self._fill()
+
+    def _ask_drop(self) -> None:
+        if QMessageBox.question(self, "보관 삭제", "고른 보관 내용을 삭제합니다. 되살릴 수 없습니다."
+                                ) == QMessageBox.StandardButton.Yes:
+            self.drop()
+
+    def drop(self) -> None:
+        if self._ref() is None:
+            return
+        try:
+            G.stash_drop(self.repo, self._ref())
+        except G.GitError as e:
+            warn(self, "보관 삭제", str(e))
+        self._fill()
 
 
 class HistoryTab(QWidget):
@@ -475,6 +614,26 @@ class FileVersionWindow(QDialog):
         lay.addLayout(foot)
 
 
+class DiffWindow(QDialog):
+    """두 버전의 차이를 보여 주는 창."""
+
+    def __init__(self, parent, title: str, text: str):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.resize(940, 720)
+        self.view = TextView(diff=True)
+        self.view.setPlainText(text or "두 버전의 내용이 같습니다.")
+        foot = QHBoxLayout()
+        foot.addStretch()
+        foot.addWidget(button("닫기", self.close))
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.addWidget(label(title, "muted"))
+        lay.addWidget(self.view)
+        lay.addLayout(foot)
+
+
 class FileTab(QWidget):
     """왼쪽에서 고른 파일이 바뀌어 온 이력."""
 
@@ -491,6 +650,8 @@ class FileTab(QWidget):
         self.versions.setHeaderLabels(["메시지", "작성자", "날짜", "해시"])
         self.versions.setRootIsDecorated(False)
         self.versions.setUniformRowHeights(True)
+        # 두 항목을 함께 고르면(Ctrl·Shift·Cmd) 서로 비교할 수 있다
+        self.versions.setSelectionMode(QTreeWidget.SelectionMode.ExtendedSelection)
         for col, width in enumerate([360, 90, 150]):
             self.versions.setColumnWidth(col, width)
         self.versions.currentItemChanged.connect(lambda *_: self._show())
@@ -563,6 +724,11 @@ class FileTab(QWidget):
             return
         menu = QMenu(self)
         menu.addAction("이 시점의 파일 열람").triggered.connect(lambda _checked=False: self.open_version())
+        menu.addAction("지금 파일과 비교").triggered.connect(lambda _checked=False: self.compare_working())
+        two = menu.addAction("고른 두 버전 비교")
+        two.setEnabled(len(self.versions.selectedItems()) == 2)
+        two.triggered.connect(lambda _checked=False: self.compare_selected())
+        menu.addSeparator()
         menu.addAction("이 파일만 이 버전으로 되돌리기…").triggered.connect(
             lambda _checked=False: self._ask_restore())
         menu.exec(self.versions.viewport().mapToGlobal(pos))
@@ -575,6 +741,31 @@ class FileTab(QWidget):
         window = FileVersionWindow(self, self.repo, v)
         window.show()
         return window
+
+    def _open_diff(self, title: str, fn, *args) -> DiffWindow | None:
+        try:
+            window = DiffWindow(self, title, fn(self.repo, *args))
+        except G.GitError as e:
+            warn(self, "버전 비교", str(e))
+            return None
+        window.show()
+        return window
+
+    def compare_working(self) -> DiffWindow | None:
+        """고른 시점과 지금 작업 폴더의 파일을 비교한다."""
+        v = self._version()
+        if v is None:
+            return None
+        return self._open_diff(f"{self.rel} — {v.short} ({v.date}) → 지금 파일", G.diff_with_working, v, self.rel)
+
+    def compare_selected(self) -> DiffWindow | None:
+        """함께 고른 두 시점을 비교한다. 오래된 쪽에서 새로운 쪽으로의 변화를 보여 준다."""
+        rows = sorted(self.versions.selectedItems(), key=self.versions.indexOfTopLevelItem)
+        if len(rows) != 2 or self.repo is None:
+            return None
+        new, old = (r.data(0, _DATA) for r in rows)  # 목록은 최신이 위
+        return self._open_diff(f"{self.rel} — {old.short} ({old.date}) → {new.short} ({new.date})",
+                               G.diff_versions, old, new)
 
     def _ask_restore(self) -> None:
         v = self._version()

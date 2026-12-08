@@ -358,6 +358,64 @@ def test_file_history_open_version_and_restore_file(window, world):
     assert window.explorer.statuses[world.mine].change_count == 1
 
 
+def select_repo(window):
+    window.explorer.tree.setCurrentItem(top(window))
+    return window.panel
+
+
+def test_discard_stash_and_amend_in_changes_tab(window, world, monkeypatch):
+    from repo_sync.ui import repo_panel
+    warned = []
+    monkeypatch.setattr(repo_panel, "warn", lambda _p, _t, text: warned.append(text))
+    tab = select_repo(window).changes
+    # 변경 버리기
+    write(world.mine, "a.txt", "changed\n")
+    write(world.mine, "new.txt", "n\n")
+    window.panel.reload()
+    assert tab.unstaged.count() == 2
+    tab.discard([tab.unstaged.item(i).data(repo_panel._DATA) for i in range(2)])
+    assert tab.unstaged.count() == 0 and not (world.mine / "new.txt").exists()
+    # 임시 보관
+    write(world.mine, "a.txt", "wip\n")
+    tab.stash("나중에")
+    assert tab.unstaged.count() == 0 and tab.stash_list_btn.text() == "보관 목록 (1)"
+    d = repo_panel.StashDialog(tab, world.mine)
+    assert d.list.count() == 1 and "나중에" in d.list.item(0).text() and "+wip" in d.diff.toPlainText()
+    d.pop()
+    assert d.list.count() == 0 and not d.pop_btn.isEnabled() and (world.mine / "a.txt").read_text() == "wip\n"
+    # 직전 커밋 고치기: push 한 커밋은 막는다
+    tab.amend.setChecked(True)
+    assert not tab.amend.isChecked() and "이미 push" in warned[-1]
+    window.panel.reload()
+    tab._stage(True)
+    tab.message.setText("첫 커밋")
+    tab._commit()
+    tab.amend.setChecked(True)
+    assert tab.message.text() == "첫 커밋"
+    tab.message.setText("고친 메시지")
+    tab._commit()
+    assert g(world.mine, "log", "-1", "--format=%s") == "고친 메시지" and not tab.amend.isChecked()
+    assert g(world.mine, "rev-list", "--count", "HEAD") == "2"
+
+
+def test_file_history_compare_versions(window, world):
+    commit(world.mine, "a.txt", "two\n", "second")
+    commit(world.mine, "a.txt", "three\n", "third")
+    write(world.mine, "a.txt", "working\n")
+    panel = select_repo(window)
+    tab = panel.file
+    panel.show_file(world.mine / "a.txt", switch=True)
+    tab.versions.setCurrentItem(tab.versions.topLevelItem(2))  # first
+    d = tab.compare_working()
+    assert "-one" in d.view.toPlainText() and "+working" in d.view.toPlainText() and "지금 파일" in d.windowTitle()
+    assert tab.compare_selected() is None  # 하나만 고른 상태
+    tab.versions.topLevelItem(0).setSelected(True)
+    d2 = tab.compare_selected()
+    assert "-one" in d2.view.toPlainText() and "+three" in d2.view.toPlainText()
+    d.close()
+    d2.close()
+
+
 def test_clone_dialog(window, world, monkeypatch):
     repos = [GH.RemoteRepo("me/remote", str(world.remote), "설명", False),
              GH.RemoteRepo("me/other", "git@github.com:me/other.git", "", True)]

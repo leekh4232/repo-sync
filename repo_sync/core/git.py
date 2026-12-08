@@ -243,6 +243,8 @@ def skip_reason(st: RepoStatus) -> str | None:
     """일괄 동기화에서 이 저장소를 건너뛸 이유. 없으면 None."""
     if st.in_progress:
         return _IN_PROGRESS_LABEL[st.in_progress]
+    if st.conflicted:  # 병합 중이 아닌 충돌(임시 보관을 꺼내다 난 충돌 등). 충돌 표시째 커밋되지 않게 한다
+        return "충돌 파일 있음"
     if st.branch is None:
         return "분리된 HEAD"
     if st.upstream is None:
@@ -462,6 +464,111 @@ def commit(repo: Path | str, message: str) -> None:
     if not message.strip():
         raise GitError("커밋 메시지를 입력하세요")
     git(repo, "commit", "-q", "-m", message)
+
+
+def discard(repo: Path | str, changes: list[FileChange]) -> None:
+    """스테이지하지 않은 변경을 버린다. 추적 중인 파일은 스테이지(없으면 마지막 커밋) 상태로 되돌리고, 새 파일은 지운다."""
+    if any(c.code == "U" for c in changes):
+        raise GitError("충돌 파일은 버릴 수 없습니다. 충돌을 먼저 해결하세요.")
+    tracked = [c.path for c in changes if c.code != "?"]
+    if tracked:
+        git(repo, "checkout", "-q", "--", *tracked)
+    for c in changes:
+        if c.code == "?":
+            try:
+                (Path(repo) / c.path).unlink(missing_ok=True)
+            except OSError as e:
+                raise GitError(str(e)) from e
+
+
+def last_message(repo: Path | str) -> str:
+    return git(repo, "log", "-1", "--format=%B").strip()
+
+
+def head_pushed(repo: Path | str) -> bool:
+    """지금 커밋이 이미 원격 브랜치에 올라가 있는지."""
+    return bool(git(repo, "branch", "-r", "--contains", "HEAD").strip())
+
+
+def ensure_amendable(repo: Path | str) -> None:
+    if not has_head(repo):
+        raise GitError("고칠 커밋이 아직 없습니다")
+    if head_pushed(repo):
+        raise GitError("이미 push 한 커밋은 고칠 수 없습니다. 고치면 원격과 히스토리가 달라져 push 가 막힙니다.")
+
+
+def amend(repo: Path | str, message: str) -> None:
+    """직전 커밋의 메시지를 바꾸고, 스테이지한 변경이 있으면 그 커밋에 더한다."""
+    if not message.strip():
+        raise GitError("커밋 메시지를 입력하세요")
+    ensure_amendable(repo)
+    # 화면에서는 첫 줄만 고친다. 첫 줄이 그대로면 본문까지 있는 원래 메시지를 유지한다
+    same = message.strip() == last_message(repo).split("\n", 1)[0].strip()
+    git(repo, "commit", "--amend", "-q", *(["--no-edit"] if same else ["-m", message]))
+
+
+# ---------------------------------------------------------------- 임시 보관(stash)
+
+@dataclass
+class Stash:
+    ref: str  # stash@{0}
+    message: str
+    date: str
+
+
+def stash_list(repo: Path | str) -> list[Stash]:
+    r = git_run(repo, "stash", "list", "--date=format:%Y-%m-%d %H:%M", "--format=%gd%x1f%gs%x1f%cd")
+    if not r.ok:
+        return []
+    out = []
+    for line in r.text.splitlines():
+        _ref, message, date = line.split("\x1f")
+        out.append(Stash(f"stash@{{{len(out)}}}", message, date))  # --date 를 주면 %gd 가 날짜로 바뀌므로 순번으로 만든다
+    return out
+
+
+def stash_save(repo: Path | str, message: str = "") -> None:
+    """커밋하지 않은 변경(새 파일 포함)을 모두 치워 보관한다."""
+    if not get_status(repo).dirty:
+        raise GitError("보관할 변경이 없습니다")
+    args = ["stash", "push", "-q", "--include-untracked"]
+    git(repo, *args, *(["-m", message.strip()] if message.strip() else []))
+
+
+def stash_pop(repo: Path | str, ref: str) -> None:
+    """보관한 변경을 다시 꺼낸다. 충돌이 나면 보관한 것은 목록에 남는다."""
+    r = git_run(repo, "stash", "pop", "-q", ref)
+    if r.ok:
+        return
+    if get_status(repo).conflicted:
+        raise GitError("꺼내는 중 충돌이 났습니다. 충돌 표시(<<<<<<<)가 들어간 파일을 직접 고친 뒤 스테이지하세요. "
+                       "보관한 내용은 목록에 그대로 남아 있습니다.")
+    raise GitError(r.message)
+
+
+def stash_drop(repo: Path | str, ref: str) -> None:
+    git(repo, "stash", "drop", "-q", ref)
+
+
+def stash_diff(repo: Path | str, ref: str) -> str:
+    r = git_run(repo, "stash", "show", "-p", "--include-untracked", ref)
+    if not r.ok:  # 오래된 git 은 --include-untracked 를 모른다
+        r = git_run(repo, "stash", "show", "-p", ref)
+    return r.text if r.ok else r.message
+
+
+# ---------------------------------------------------------------- 버전 비교
+
+def diff_versions(repo: Path | str, old: FileVersion, new: FileVersion) -> str:
+    """파일의 두 시점 사이의 차이."""
+    return git(repo, "diff", f"{old.sha}:{old.path}", f"{new.sha}:{new.path}")
+
+
+def diff_with_working(repo: Path | str, v: FileVersion, target: str) -> str:
+    """고른 시점과 지금 작업 폴더의 파일 사이의 차이."""
+    if not (Path(repo) / target).is_file():
+        raise GitError("지금은 이 파일이 없습니다")
+    return git(repo, "diff", f"{v.sha}:{v.path}", "--", target)
 
 
 # ---------------------------------------------------------------- 브랜치

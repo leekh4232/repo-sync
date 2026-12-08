@@ -208,3 +208,83 @@ def test_restore_single_file_to_old_version(world):
     assert [c.path for c in G.get_status(world.mine).unstaged] == ["renamed.txt"]
     with pytest.raises(G.GitError, match="없어"):
         G.restore_file(world.mine, first.sha, "renamed.txt")
+
+
+def test_discard_restores_tracked_and_deletes_new(world):
+    write(world.mine, "a.txt", "changed\n")
+    write(world.mine, "keep.txt", "staged\n")
+    g(world.mine, "add", "keep.txt")
+    write(world.mine, "new.txt", "n\n")
+    st = G.get_status(world.mine)
+    G.discard(world.mine, [c for c in st.unstaged if c.path in ("a.txt", "new.txt")])
+    assert (world.mine / "a.txt").read_text() == "one\n" and not (world.mine / "new.txt").exists()
+    st = G.get_status(world.mine)  # 스테이지한 것은 그대로
+    assert [c.path for c in st.staged] == ["keep.txt"] and not st.unstaged
+    with pytest.raises(G.GitError, match="충돌"):
+        G.discard(world.mine, [G.FileChange("x", "U")])
+
+
+def test_stash_save_list_pop_drop(world):
+    with pytest.raises(G.GitError, match="보관할 변경"):
+        G.stash_save(world.mine)
+    write(world.mine, "a.txt", "wip\n")
+    write(world.mine, "new.txt", "n\n")
+    G.stash_save(world.mine, "작업 중")
+    assert not G.get_status(world.mine).dirty and not (world.mine / "new.txt").exists()
+    write(world.mine, "b.txt", "b\n")
+    G.stash_save(world.mine)
+    found = G.stash_list(world.mine)
+    assert [s.ref for s in found] == ["stash@{0}", "stash@{1}"] and "작업 중" in found[1].message
+    assert "+wip" in G.stash_diff(world.mine, "stash@{1}")
+    G.stash_drop(world.mine, "stash@{0}")
+    G.stash_pop(world.mine, "stash@{0}")
+    assert (world.mine / "a.txt").read_text() == "wip\n" and (world.mine / "new.txt").exists()
+    assert G.stash_list(world.mine) == []
+
+
+def test_stash_pop_conflict_keeps_stash_and_blocks_auto_commit(world):
+    from repo_sync.core import sync as S
+    write(world.mine, "a.txt", "mine\n")
+    G.stash_save(world.mine)
+    commit(world.mine, "a.txt", "other\n", "다른 수정")
+    with pytest.raises(G.GitError, match="충돌"):
+        G.stash_pop(world.mine, "stash@{0}")
+    st = G.get_status(world.mine)
+    assert st.conflicted == ["a.txt"] and len(G.stash_list(world.mine)) == 1
+    # 충돌 표시가 든 파일이 자동 커밋으로 올라가지 않는다
+    assert G.skip_reason(st) == "충돌 파일 있음"
+    for action in ("sync", "commit", "commit_push"):
+        assert S.run_action(world.mine, action, "m").outcome is S.Outcome.SKIPPED
+
+
+def test_amend_changes_last_commit_only_before_push(world):
+    with pytest.raises(G.GitError, match="이미 push"):
+        G.amend(world.mine, "고침")
+    write(world.mine, "b.txt", "b\n")
+    g(world.mine, "add", "-A")
+    g(world.mine, "commit", "-q", "-m", "제목", "-m", "본문 줄")
+    count = g(world.mine, "rev-list", "--count", "HEAD")
+    write(world.mine, "c.txt", "c\n")
+    g(world.mine, "add", "-A")
+    G.amend(world.mine, "제목")  # 첫 줄이 그대로면 본문을 유지하고 파일만 더한다
+    assert G.last_message(world.mine) == "제목\n\n본문 줄"
+    assert g(world.mine, "show", "--name-only", "--format=", "HEAD").split() == ["b.txt", "c.txt"]
+    G.amend(world.mine, "새 제목")
+    assert G.last_message(world.mine) == "새 제목" and g(world.mine, "rev-list", "--count", "HEAD") == count
+
+
+def test_diff_between_versions_and_with_working_file(world):
+    commit(world.mine, "a.txt", "two\n", "second")
+    g(world.mine, "mv", "a.txt", "b.txt")
+    g(world.mine, "commit", "-q", "-m", "rename")
+    commit(world.mine, "b.txt", "three\n", "third")
+    v = G.file_log(world.mine, "b.txt")
+    assert [x.subject for x in v] == ["third", "rename", "second", "first"]
+    d = G.diff_versions(world.mine, v[-1], v[0])  # 이름이 바뀐 앞뒤도 비교된다
+    assert "-one" in d and "+three" in d
+    write(world.mine, "b.txt", "working\n")
+    d = G.diff_with_working(world.mine, v[-1], "b.txt")
+    assert "-one" in d and "+working" in d
+    with pytest.raises(G.GitError, match="없습니다"):
+        G.diff_with_working(world.mine, v[-1], "gone.txt")
+

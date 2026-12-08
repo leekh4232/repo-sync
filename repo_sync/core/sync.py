@@ -260,7 +260,7 @@ def commit_repo(repo: Path | str, message: str, push: bool = False) -> SyncResul
             return SyncResult(repo, Outcome.FAILED, st.error)
         reason = skip_reason(st)
         # 커밋만 할 때는 추적 브랜치가 없어도 된다
-        if reason and (push or st.in_progress or st.branch is None):
+        if reason and (push or st.in_progress or st.conflicted or st.branch is None):
             return SyncResult(repo, Outcome.SKIPPED, reason)
         secrets = secret_candidates(st.untracked)
         if secrets:
