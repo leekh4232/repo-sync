@@ -623,7 +623,8 @@ class RepoPanel(QWidget):
         self.push_btn.clicked.connect(lambda: self._network("push 하는 중…", S.push_repo))
         self.conflict_btn.clicked.connect(
             lambda: self.conflictRequested.emit(self.repo, None, False))
-        self.reload_btn.clicked.connect(self.reload)
+        self.reload_btn.clicked.connect(self.refresh)
+        self.reload_btn.setToolTip("이 저장소의 상태를 다시 읽고, fetch 해 원격과의 앞섬·뒤처짐도 새로 계산")
 
         head = QHBoxLayout()
         names = QVBoxLayout()
@@ -699,6 +700,21 @@ class RepoPanel(QWidget):
         self.conflict_btn.setVisible(st.in_progress == "merge")
         self._load_tab()
         self.statusChanged.emit(st)
+
+    def refresh(self) -> None:
+        """「새로 고침」 버튼: 로컬 상태를 바로 다시 읽고, 원격(fetch)까지 확인해 한 번 더 읽는다."""
+        repo = self.repo
+        if not repo:
+            return
+        self.reload()
+        self.busy.setText("원격을 확인하는 중…")
+
+        def done(_result=None) -> None:
+            self.busy.setText("")
+            if repo == self.repo:
+                self.reload()
+
+        run_async(lambda: S.fetch_repo(repo), done, done)
 
     def _load_tab(self) -> None:
         if self.repo and self.status:

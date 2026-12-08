@@ -65,6 +65,16 @@ def test_refresh_button_also_checks_remote(window, world):
     wait(lambda: top(window).text(1) == "변경 1  ↓1")
 
 
+def test_panel_refresh_button_also_checks_remote(window, world):
+    window.explorer.tree.setCurrentItem(top(window))
+    remote_change(world, "r.txt", "r\n")
+    write(world.mine, "new.txt", "n\n")
+    window.panel.reload_btn.click()
+    assert window.panel.sub.text() == "변경 1"  # 로컬 상태는 바로 보인다
+    wait(lambda: window.panel.sub.text() == "변경 1  ↓1" and top(window).text(1) == "변경 1  ↓1")
+    assert window.panel.busy.text() == ""
+
+
 def test_navigate_like_file_explorer(window, world):
     commit(world.mine, "docs/guide.md", "# guide\n", "안내서 추가")
     commit(world.mine, "docs/guide.md", "# guide\n\n둘째 줄\n", "안내서 보강")
