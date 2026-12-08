@@ -276,3 +276,24 @@ def test_revert_repo_from_history_tab(window, world):
     h.commits.setCurrentItem(h.commits.topLevelItem(2))
     h._revert(hard=True)
     assert h.commits.topLevelItemCount() == 1
+
+
+def test_ssh_dialog_generate_and_choose(window, tmp_path):
+    import shutil
+    from repo_sync.core import ssh as SSH
+    if shutil.which("ssh-keygen") is None:
+        pytest.skip("ssh-keygen 없음")
+    try:
+        d = dialogs.SshDialog(window, (False, "gh 없음"))
+        assert d.current.text().startswith("시스템 기본값") and not d.default_btn.isEnabled()
+        d.new_path.setText(str(tmp_path / "id_new"))
+        d.comment.setText("ui-test")
+        d._generate()
+        assert G.SSH_KEY == tmp_path / "id_new" and d.current.text() == str(tmp_path / "id_new")
+        assert d.public.toPlainText().endswith("ui-test") and not d.register_btn.isEnabled()
+        d._activate(None)
+        assert G.SSH_KEY is None and d.public.toPlainText() == ""
+        d._activate(tmp_path / "id_new")
+        assert SSH.load_saved() == tmp_path / "id_new"
+    finally:
+        G.SSH_KEY = None

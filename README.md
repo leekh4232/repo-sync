@@ -111,6 +111,19 @@ python -m repo_sync
 - 「GitHub 저장소도 함께 만들기」를 켜면 이름·설명·공개 범위를 정해 GitHub 저장소를 만들고, `origin` 으로 연결한 뒤 첫 push 까지 합니다.
 - README 와 .gitignore 를 모두 끄면 커밋이 없어 올릴 것이 없으므로, 원격 연결까지만 합니다.
 
+### SSH 키(인증서)
+
+위쪽의 「SSH 키」에서 다룹니다.
+
+![SSH 키](docs/screenshots/15-ssh-key.png)
+
+- 새 키 만들기: ed25519 키 쌍을 만듭니다. 저장할 경로·설명·암호를 정할 수 있고, 이미 있는 파일은 덮어쓰지 않습니다.
+- 다른 키 파일 지정: 기본 위치가 아닌 곳의 개인 키를 고르면, 이 프로그램의 pull·push·fetch 가 그 키만 씁니다. 「시스템 기본값으로」를 누르면 ssh 설정과 ssh-agent 를 따르던 원래 상태로 돌아갑니다.
+- 공개 키 복사, GitHub 계정에 등록(`gh` 사용), GitHub 연결 확인을 할 수 있습니다.
+- 지정한 키는 이 프로그램이 부르는 git 에만 적용됩니다. 터미널의 git 이나 `~/.ssh/config` 는 바꾸지 않습니다.
+- 설정에는 키 파일의 경로만 저장합니다. 암호를 건 키는 ssh-agent 에 등록해 두어야 쓸 수 있습니다.
+- GitHub 등록에 권한이 모자라면 `gh auth refresh -h github.com -s admin:public_key` 를 실행하라는 안내가 나옵니다.
+
 ### GitHub Pages
 
 고른 저장소의 「GitHub Pages」 탭에서 설정합니다.

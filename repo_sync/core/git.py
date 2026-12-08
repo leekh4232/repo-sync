@@ -21,14 +21,25 @@ _GIT_ENV = {
 _SCAN_SKIP = {"node_modules", "venv", "__pycache__", "site-packages"}
 
 
+# 앱에서 지정한 SSH 개인 키. None 이면 시스템 기본값(ssh 설정·ssh-agent)을 쓴다. core.ssh 가 바꾼다.
+SSH_KEY: Path | None = None
+
+
 class GitError(Exception):
     pass
+
+
+def _env() -> dict[str, str]:
+    if SSH_KEY is None:
+        return _GIT_ENV
+    quoted = "'" + SSH_KEY.as_posix().replace("'", "'\\''") + "'"
+    return {**_GIT_ENV, "GIT_SSH_COMMAND": f"ssh -i {quoted} -o IdentitiesOnly=yes"}
 
 
 def git_run(repo: Path | str, *args: str, input: bytes | None = None,
             timeout: float = LOCAL_TIMEOUT) -> Result:
     return run(["git", "-c", "core.quotepath=false", *args], cwd=str(repo),
-               input=input, timeout=timeout, env=_GIT_ENV)
+               input=input, timeout=timeout, env=_env())
 
 
 def git(repo: Path | str, *args: str, input: bytes | None = None,

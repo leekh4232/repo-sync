@@ -56,6 +56,16 @@ def create_remote(repo: Path | str, name: str, description: str, private: bool, 
     return r.text.strip().splitlines()[0] if r.text.strip() else ""
 
 
+def add_ssh_key(public_key_file: Path | str, title: str) -> None:
+    """공개 키를 GitHub 계정에 등록한다."""
+    r = _gh(["ssh-key", "add", str(public_key_file), "--title", title])
+    if not r.ok:
+        message = r.message
+        if "admin:public_key" in message:
+            message += "\n\n터미널에서 `gh auth refresh -h github.com -s admin:public_key` 를 실행해 권한을 추가한 뒤 다시 시도하세요."
+        raise GitHubError(message)
+
+
 # ---------------------------------------------------------------- Pages
 
 @dataclass

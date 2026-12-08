@@ -6,7 +6,8 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QBrush
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QProgressBar,
                                QPushButton, QRadioButton, QSplitter, QTreeWidget, QTreeWidgetItem,
                                QVBoxLayout, QWidget)
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout, QGrou
 from ..core import create as C
 from ..core import git as G
 from ..core import github as GH
+from ..core import ssh as SSH
 from ..core import sync as S
 from ..core.sync import Outcome
 from .common import (BADGES, BLUE, GRAY, GREEN, ORANGE, RED, BadgeDelegate, TextView, button, label,
@@ -481,3 +483,155 @@ class CreateDialog(QDialog):
         self.create_btn.setEnabled(True)
         self.status.setText(f"만들 위치: {self.home}")
         warn(self, "새 저장소", message)
+
+
+class SshDialog(QDialog):
+    """SSH 키(인증서): 사용할 키 지정, 새 키 만들기, 공개 키 복사·GitHub 등록."""
+
+    def __init__(self, parent, gh_state: tuple[bool, str] | None):
+        super().__init__(parent)
+        self.setWindowTitle("SSH 키(인증서)")
+        self.setMinimumWidth(680)
+        self.gh_ok = bool(gh_state and gh_state[0])
+
+        self.current = label(name="chip")
+        self.current.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        choose_btn = button("다른 키 파일 지정…", self._choose)
+        self.default_btn = button("시스템 기본값으로", lambda: self._activate(None))
+        row = QHBoxLayout()
+        row.addWidget(choose_btn)
+        row.addWidget(self.default_btn)
+        row.addStretch()
+
+        self.public = TextView()
+        self.public.setLineWrapMode(TextView.LineWrapMode.WidgetWidth)
+        self.public.setFixedHeight(86)
+        self.copy_btn = button("공개 키 복사", self._copy)
+        self.register_btn = button("GitHub 에 등록", self._register)
+        self.test_btn = button("GitHub 연결 확인", self._test)
+        keys = QHBoxLayout()
+        for b in (self.copy_btn, self.register_btn, self.test_btn):
+            keys.addWidget(b)
+        keys.addStretch()
+        self.status = label(name="muted")
+        self.status.setWordWrap(True)
+
+        box = QGroupBox("새 키 만들기 (ed25519)")
+        self.new_path = QLineEdit(str(SSH.default_new_key_path()))
+        self.comment = QLineEdit(f"{S.machine_name()}")
+        self.passphrase = QLineEdit(placeholderText="비워 두면 암호 없는 키")
+        self.passphrase.setEchoMode(QLineEdit.EchoMode.Password)
+        self.use_new = QCheckBox("만든 뒤 이 키를 사용")
+        self.use_new.setChecked(True)
+        self.create_btn = button("키 만들기", self._generate, "primary")
+        form = QFormLayout(box)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.addRow("저장할 경로", self.new_path)
+        form.addRow("설명", self.comment)
+        form.addRow("암호", self.passphrase)
+        form.addRow("", label("암호를 건 키는 ssh-agent 에 등록해 두어야 이 프로그램에서 쓸 수 있습니다.", "muted"))
+        make = QHBoxLayout()
+        make.addWidget(self.use_new)
+        make.addStretch()
+        make.addWidget(self.create_btn)
+        form.addRow("", make)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+        lay.addWidget(label("git 이 사용할 키", "section"))
+        lay.addWidget(self.current)
+        lay.addLayout(row)
+        lay.addWidget(label("공개 키", "section"))
+        lay.addWidget(self.public)
+        lay.addLayout(keys)
+        lay.addWidget(self.status)
+        lay.addWidget(box)
+        close = QHBoxLayout()
+        close.addStretch()
+        close.addWidget(button("닫기", self.accept))
+        lay.addLayout(close)
+        self._refresh()
+
+    def _refresh(self) -> None:
+        key = G.SSH_KEY
+        self.current.setText(str(key) if key else "시스템 기본값 (ssh 설정과 ssh-agent 를 따름)")
+        self.default_btn.setEnabled(key is not None)
+        text = ""
+        if key:
+            try:
+                text = SSH.public_key(key)
+            except SSH.SshError as e:
+                self.status.setText(str(e))
+        self.public.setPlainText(text)
+        self.copy_btn.setEnabled(bool(text))
+        self.register_btn.setEnabled(bool(text) and self.gh_ok)
+        self.register_btn.setToolTip("" if self.gh_ok else "gh CLI 를 쓸 수 없어 등록할 수 없습니다. 공개 키를 복사해 GitHub 설정에 직접 붙여 넣으세요.")
+
+    def _activate(self, path) -> bool:
+        try:
+            SSH.activate(path)
+        except SSH.SshError as e:
+            warn(self, "SSH 키", str(e))
+            return False
+        self.status.setText("이제부터 이 프로그램의 pull·push 는 이 키를 씁니다." if path
+                            else "시스템 기본값을 씁니다.")
+        self._refresh()
+        return True
+
+    def _choose(self) -> None:
+        start = SSH.ssh_dir() if SSH.ssh_dir().is_dir() else Path.home()
+        chosen, _ = QFileDialog.getOpenFileName(self, "SSH 개인 키 파일 선택", str(start))
+        if chosen:
+            self._activate(chosen)
+
+    def _copy(self) -> None:
+        QGuiApplication.clipboard().setText(self.public.toPlainText())
+        self.status.setText("공개 키를 복사했습니다. GitHub → Settings → SSH and GPG keys 에 붙여 넣을 수 있습니다.")
+
+    def _generate(self) -> None:
+        path, comment, passphrase = self.new_path.text().strip(), self.comment.text().strip(), self.passphrase.text()
+        use = self.use_new.isChecked()
+        if not path:
+            warn(self, "SSH 키", "저장할 경로를 입력하세요.")
+            return
+        try:
+            SSH.generate(path, comment, passphrase)
+        except SSH.SshError as e:
+            warn(self, "SSH 키", str(e))
+            return
+        self.passphrase.clear()
+        self.new_path.setText(str(SSH.default_new_key_path()))
+        if use and self._activate(Path(path).expanduser()):
+            self.status.setText(f"키를 만들어 사용하도록 지정했습니다: {path}\nGitHub 에 공개 키를 등록해야 쓸 수 있습니다.")
+        else:
+            self.status.setText(f"키를 만들었습니다: {path}")
+
+    def _busy(self, text: str) -> None:
+        self.status.setText(text)
+        self.register_btn.setEnabled(False)
+        self.test_btn.setEnabled(False)
+
+    def _done(self, text: str) -> None:
+        self.test_btn.setEnabled(True)
+        self._refresh()
+        self.status.setText(text)
+
+    def _register(self) -> None:
+        key = G.SSH_KEY
+        pub = Path(f"{key}.pub")
+        if not pub.is_file():
+            warn(self, "SSH 키", "공개 키 파일(.pub)이 없어 등록할 수 없습니다. 공개 키를 복사해 직접 등록하세요.")
+            return
+        title = f"repo-sync ({S.machine_name()})"
+        self._busy("GitHub 에 등록하는 중…")
+        run_async(lambda: GH.add_ssh_key(pub, title),
+                  lambda _r: self._done("GitHub 계정에 공개 키를 등록했습니다."),
+                  lambda msg: self._done(f"등록 실패: {msg}"))
+
+    def _test(self) -> None:
+        key = G.SSH_KEY
+        self._busy("GitHub 에 연결해 보는 중…")
+        run_async(lambda: SSH.test_github(key),
+                  lambda r: self._done(("연결 성공: " if r[0] else "연결 실패: ") + r[1]),
+                  lambda msg: self._done(f"연결 실패: {msg}"))

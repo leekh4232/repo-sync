@@ -15,7 +15,7 @@ from ..core import settings
 from ..core import sync as S
 from ..core.sync import Outcome
 from .common import button, label, run_async, warn
-from .dialogs import ConflictDialog, CreateDialog, SyncDialog
+from .dialogs import ConflictDialog, CreateDialog, SshDialog, SyncDialog
 from .explorer import Explorer
 from .repo_panel import RepoPanel
 
@@ -37,6 +37,7 @@ class MainWindow(QMainWindow):
         head.addSpacing(6)
         head.addWidget(self.home_label, 1)
         for text, tip, slot, kind in (
+            ("SSH 키", "SSH 키(인증서)를 만들거나 사용할 키를 지정", self.open_ssh, ""),
             ("홈 폴더 변경", "관리할 홈 폴더를 바꿈", self.choose_home, ""),
             ("원격 확인", "모든 저장소를 fetch 해 앞섬·뒤처짐을 새로 계산", lambda: self.refresh(fetch=True), ""),
             ("새로 고침", "홈 폴더를 다시 훑어 상태를 읽음", self.refresh, ""),
@@ -133,6 +134,9 @@ class MainWindow(QMainWindow):
         SyncDialog(self, self.home, self.explorer.checked_repos()).exec()
         self.refresh()
         self.panel.reload()
+
+    def open_ssh(self) -> None:
+        SshDialog(self, self.gh_state).exec()
 
     def open_create(self) -> None:
         dialog = CreateDialog(self, self.home, self.gh_state)

@@ -36,7 +36,10 @@ def main() -> int:
             return 0
         settings.set_home(home)
 
+    from .core import ssh
     from .ui.main_window import MainWindow
+
+    ssh.load_saved()
 
     window = MainWindow(home)
     window.show()
