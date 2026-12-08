@@ -234,3 +234,20 @@ def test_commit_and_push_button(window, world):
     tab._commit(push=True)
     wait(lambda: window.panel.pull_btn.isEnabled() and G.get_status(world.mine).ahead == 0)
     assert g(world.remote, "log", "-1", "--format=%s", "main") == "한 번에"
+
+
+def test_right_click_action_on_single_repo(window, world, monkeypatch):
+    from repo_sync.ui import main_window
+    monkeypatch.setattr(main_window, "warn", lambda *a: None)
+    remote_change(world, "r.txt", "r\n")
+    write(world.mine, "local.txt", "l\n")
+    window.run_repo_action(world.mine, "commit", "우클릭 커밋")
+    wait(lambda: "성공" in window.statusBar().currentMessage())
+    assert g(world.mine, "log", "-1", "--format=%s") == "우클릭 커밋" and top(window).text(1) == "↑1"
+    window.run_repo_action(world.mine, "sync", "우클릭 동기화")
+    wait(lambda: "pull → push" in window.statusBar().currentMessage())
+    assert top(window).text(1) == "최신" and (world.mine / "r.txt").exists()
+    # 추적 브랜치가 없어도 직접 고른 push 는 올리면서 추적을 건다
+    g(world.mine, "switch", "-q", "-c", "feature")
+    window.run_repo_action(world.mine, "push")
+    wait(lambda: G.get_status(world.mine).upstream == "origin/feature")

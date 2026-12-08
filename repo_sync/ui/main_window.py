@@ -5,15 +5,16 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QMainWindow, QSizePolicy, QSplitter,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QInputDialog, QLineEdit, QMainWindow,
+                               QSizePolicy, QSplitter, QVBoxLayout, QWidget)
 
 from .. import __version__
 from ..core import git as G
 from ..core import github as GH
 from ..core import settings
 from ..core import sync as S
-from .common import button, label, run_async
+from ..core.sync import Outcome
+from .common import button, label, run_async, warn
 from .dialogs import ConflictDialog, CreateDialog, SyncDialog
 from .explorer import Explorer
 from .repo_panel import RepoPanel
@@ -67,6 +68,7 @@ class MainWindow(QMainWindow):
         self.explorer.fileOpened.connect(lambda p: self.panel.show_file(p, switch=True))
         self.panel.statusChanged.connect(self._repo_status_changed)
         self.panel.conflictRequested.connect(self.open_conflict)
+        self.explorer.actionRequested.connect(self.run_repo_action)
 
         self._apply_home()
         run_async(GH.availability, self._gh_checked)
@@ -136,6 +138,34 @@ class MainWindow(QMainWindow):
         dialog = CreateDialog(self, self.home, self.gh_state)
         if dialog.exec():
             self.refresh()
+
+    def run_repo_action(self, repo: Path, action: str, message: str | None = None) -> None:
+        """저장소 하나에 작업(동기화·pull·커밋·push·커밋+push)을 한다."""
+        name, needs_message = S.ACTIONS[action]
+        if needs_message and message is None:
+            message, ok = QInputDialog.getText(self, f"{repo.name} — {name}", "커밋 메시지",
+                                               QLineEdit.EchoMode.Normal, S.default_commit_message())
+            if not ok or not message.strip():
+                return
+        message = (message or "").strip()
+        # 저장소 하나를 직접 고른 push 는 추적 브랜치가 없으면 origin 에 올리며 추적을 건다
+        job = (lambda: S.push_repo(repo)) if action == "push" else (lambda: S.run_action(repo, action, message))
+        self.statusBar().showMessage(f"{repo.name}: {name} 하는 중…")
+        run_async(job, lambda r: self._repo_action_done(action, message, r),
+                  lambda msg: self._repo_action_done(action, message, S.SyncResult(repo, Outcome.FAILED, msg)))
+
+    def _repo_action_done(self, action: str, message: str, result: S.SyncResult) -> None:
+        repo = result.path
+        self.explorer.update_status(G.get_status(repo))
+        if self.panel.repo == repo:
+            self.panel.reload()
+        self.statusBar().showMessage(f"{repo.name}: {result.outcome.value} — {result.detail}")
+        if result.outcome is Outcome.CONFLICT:
+            full = action == "sync"
+            self.open_conflict(repo, message if full else None, full)
+            self.explorer.update_status(G.get_status(repo))
+        elif result.outcome is not Outcome.SUCCESS:
+            warn(self, f"{repo.name}: {result.outcome.value}", result.detail)
 
     def open_conflict(self, repo: Path, message: str | None, push: bool) -> None:
         ConflictDialog(self, repo, message, push).exec()

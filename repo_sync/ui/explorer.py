@@ -5,10 +5,12 @@ import os
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QCheckBox, QFileIconProvider, QHBoxLayout, QLabel, QSizePolicy, QToolButton,
+from PySide6.QtWidgets import (QCheckBox, QFileIconProvider, QHBoxLayout, QLabel, QMenu, QSizePolicy,
+                               QToolButton,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from ..core.git import RepoStatus, repo_of, skip_reason, status_text
+from ..core.sync import ACTIONS
 from .common import BADGES, BLUE, GRAY, GREEN, ORANGE, RED, BadgeDelegate
 
 _PATH = Qt.ItemDataRole.UserRole
@@ -41,6 +43,7 @@ class Explorer(QWidget):
     repoChanged = Signal(object)  # Path | None
     fileSelected = Signal(object)  # Path
     fileOpened = Signal(object)  # Path, 두 번 눌러 연 파일
+    actionRequested = Signal(object, str)  # 저장소, 작업 종류(sync / pull / commit / push / commit_push)
 
     def __init__(self):
         super().__init__()
@@ -87,6 +90,8 @@ class Explorer(QWidget):
         self.tree.itemDoubleClicked.connect(self._double_clicked)
         self.tree.currentItemChanged.connect(self._current_changed)
         self.tree.itemChanged.connect(self._item_changed)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._context_menu)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 12, 12, 12)
@@ -236,6 +241,18 @@ class Explorer(QWidget):
         self._set_repo(repo_of(path, list(self.statuses)))
         if path.is_file():
             self.fileSelected.emit(path)
+
+    def _context_menu(self, pos) -> None:
+        """저장소를 오른쪽 클릭하면 그 저장소 하나에 할 작업을 고르게 한다."""
+        item = self.tree.itemAt(pos)
+        repo = item.data(0, _PATH) if item else None
+        if repo not in self.statuses:
+            return
+        menu = QMenu(self)
+        for key, (text, _needs_message) in ACTIONS.items():
+            menu.addAction(text).triggered.connect(
+                lambda _checked=False, k=key: self.actionRequested.emit(repo, k))
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
 
     def _set_repo(self, repo: Path | None) -> None:
         if repo != self._repo:

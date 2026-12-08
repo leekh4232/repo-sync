@@ -44,6 +44,10 @@ QToolButton#nav {{ background: transparent; border: none; padding: 5px 9px; font
 QToolButton#nav:hover {{ background: {hover}; }}
 QToolButton#nav:disabled {{ color: {muted}; }}
 
+QMenu {{ background: {surface}; border: 1px solid {border}; border-radius: 8px; padding: 5px; }}
+QMenu::item {{ padding: 7px 22px 7px 14px; border-radius: 5px; }}
+QMenu::item:selected {{ background: {selection}; color: {text}; }}
+
 QCheckBox, QRadioButton {{ spacing: 8px; }}
 QCheckBox::indicator, QGroupBox::indicator, QTreeView::indicator {{
     width: 15px; height: 15px; border: 1px solid {muted}; border-radius: 4px; background: {field}; }}
