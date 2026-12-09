@@ -1,4 +1,4 @@
-"""작업 기록: 일괄 작업·저장소별 작업·예약 동기화의 결과를 이 컴퓨터에 남긴다."""
+"""작업 기록: 일괄 작업·저장소별 작업·정기작업의 결과를 이 컴퓨터에 남긴다."""
 from __future__ import annotations
 
 import json
@@ -19,7 +19,7 @@ class Entry:
     action: str
     outcome: str  # 성공 / 건너뜀 / 실패 / 충돌
     detail: str
-    auto: bool = False  # 예약 동기화가 한 일
+    auto: bool = False  # 정기작업가 한 일
 
 
 def _file() -> Path:

@@ -496,19 +496,38 @@ def test_journal_dialog_and_ignore_menu(window, world, monkeypatch):
     assert d.tree.topLevelItemCount() == 0
 
 
-def test_automation_dialog_and_scheduled_sync(window, world, monkeypatch):
+def test_settings_dialog_and_scheduled_sync(window, world, monkeypatch):
     from datetime import timedelta
-    from repo_sync.core import journal, schedule
-    d = dialogs.AutomationDialog(window)
+    from repo_sync.core import autostart, journal, schedule
+    calls = []
+    monkeypatch.setattr(autostart, "is_enabled", lambda: False)
+    monkeypatch.setattr(autostart, "set_enabled", calls.append)
+    d = dialogs.SettingsDialog(window)
     assert d.focus.isChecked() and d.remote.isChecked() and d.mode.currentData() == "off"
+    assert d.tray.isChecked() and not d.autostart.isChecked()  # 트레이는 기본으로 켜져 있다
+    assert not d.on_start.isChecked() and not d.on_quit.isChecked()
+    assert d.conflict.currentData() == "off" and not d.prefer.isEnabled()
     assert not d.sync_minutes.isEnabled() and not d.sync_time.isEnabled()
     d.remote.setChecked(False)
     d.mode.setCurrentIndex(d.mode.findData("interval"))
     d.sync_minutes.setValue(30)
     assert d.sync_minutes.isEnabled() and not d.remote_minutes.isEnabled()
     d._save()
-    assert schedule.load() == schedule.Automation(True, 0, "interval", 30, "09:00")
-    # 간격이 차면 예약 동기화가 돌고, 그 전에는 아무것도 하지 않는다
+    assert schedule.load() == schedule.Automation(True, 0, "interval", 30, "09:00") and calls == []
+    d = dialogs.SettingsDialog(window)
+    d.autostart.setChecked(True)
+    d.on_start.setChecked(True)
+    d.on_quit.setChecked(True)
+    d.conflict.setCurrentIndex(d.conflict.findData("text"))
+    assert d.prefer.isEnabled()
+    d.prefer.setCurrentIndex(d.prefer.findData("theirs"))
+    d._save()
+    assert calls == [True]  # 바뀐 때에만 시스템에 등록한다
+    saved = schedule.load()
+    assert (saved.sync_on_start, saved.sync_on_quit, saved.conflict_auto, saved.conflict_prefer) == (
+        True, True, "text", "theirs")
+    schedule.save(schedule.Automation(True, 0, "interval", 30, "09:00"))
+    # 간격이 차면 정기작업이 돌고, 그 전에는 아무것도 하지 않는다
     window.automation = schedule.load()
     start = window._sync_checked
     remote_change(world, "r.txt", "r\n")
@@ -517,7 +536,7 @@ def test_automation_dialog_and_scheduled_sync(window, world, monkeypatch):
     assert not window._auto_syncing
     window.automation_tick(start + timedelta(minutes=30))
     assert window._auto_syncing
-    wait(lambda: "예약 동기화 끝" in window.statusBar().currentMessage())
+    wait(lambda: "정기작업 끝" in window.statusBar().currentMessage())
     assert (world.mine / "r.txt").exists() and g(world.remote, "log", "-1", "--format=%s", "main").startswith("auto commit")
     assert journal.load()[0].auto and not window._auto_syncing
     wait(lambda: top(window).text(1) == "최신")
@@ -527,6 +546,31 @@ def test_automation_dialog_and_scheduled_sync(window, world, monkeypatch):
     remote_change(world, "r2.txt", "r\n")
     window.automation_tick(start + timedelta(minutes=41))  # 동기화(30분 시점)로부터 10분 뒤
     wait(lambda: top(window).text(1) == "↓1")
+
+
+def test_close_hides_to_tray_and_quit_runs_sync_first(window, world, monkeypatch):
+    from repo_sync.core import journal, schedule
+    from repo_sync.ui import main_window as MW
+    quits = []
+    monkeypatch.setattr(MW.QApplication, "quit", lambda: quits.append(1))
+    monkeypatch.setattr(MW.QSystemTrayIcon, "isSystemTrayAvailable", lambda: True)
+    window._apply_tray()
+    assert window.tray is not None  # 기본 설정이 트레이에 두는 것
+    window.show()
+    window.close()
+    assert not window.isVisible() and quits == []  # 창만 숨고 프로그램은 남는다
+    window.show_window()
+    assert window.isVisible()
+    # 트레이를 끄면 창을 닫는 것이 곧 종료이고, 종료할 때 정기작업을 켜 두면 그것부터 한다
+    window.automation = schedule.Automation(tray=False, sync_on_quit=True)
+    window._apply_tray()
+    assert window.tray is None
+    write(world.mine, "bye.txt", "b\n")
+    window.close()
+    assert window._quitting and quits == []
+    wait(lambda: quits == [1])
+    assert g(world.remote, "log", "-1", "--format=%s", "main").startswith("auto commit")
+    assert journal.load()[0].auto
 
 
 def test_refresh_reloads_panel_only_when_status_changed(window, world):

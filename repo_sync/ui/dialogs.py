@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QForm
                                QPushButton, QRadioButton, QSpinBox, QSplitter, QTimeEdit, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
+from ..core import autostart
 from ..core import create as C
 from ..core import git as G
 from ..core import github as GH
@@ -26,7 +27,7 @@ from .common import (BADGES, BLUE, GRAY, GREEN, ORANGE, RED, BadgeDelegate, Text
 _DATA = Qt.ItemDataRole.UserRole
 _OUTCOME_COLOR = {Outcome.SUCCESS: GREEN, Outcome.SKIPPED: GRAY, Outcome.FAILED: RED,
                   Outcome.CONFLICT: ORANGE}
-_CHOICE_LABEL = {"ours": "내 것", "theirs": "원격 것", "manual": "직접 편집"}
+_CHOICE_LABEL = {"ours": "내 것", "theirs": "원격 것", "manual": "직접 편집", "auto": "자동 해결"}
 
 
 class ConflictDialog(QDialog):
@@ -96,7 +97,7 @@ class ConflictDialog(QDialog):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(12)
-        lay.addWidget(label("자동으로 풀지 않습니다. 파일마다 어느 쪽을 남길지 고른 뒤 「해결 완료」를 누르세요.", "muted"))
+        lay.addWidget(label("파일마다 어느 쪽을 남길지 고른 뒤 「해결 완료」를 누르세요.", "muted"))
         lay.addWidget(split, 1)
         lay.addLayout(bottom)
         self._reload(select=0)
@@ -265,8 +266,8 @@ class SyncDialog(QDialog):
         lay.addLayout(bottom)
 
     _HINTS = {
-        "sync": "저장소마다 pull → 커밋 → push 순서로 진행합니다. 충돌은 자동으로 풀지 않고 멈춥니다.",
-        "pull": "원격 변경만 받습니다. 커밋하지 않은 변경은 건드리지 않고, 충돌은 자동으로 풀지 않고 멈춥니다.",
+        "sync": "저장소마다 pull → 커밋 → push 순서로 진행합니다. 충돌은 환경설정의 자동 처리 수준 밖이면 멈춥니다.",
+        "pull": "원격 변경만 받습니다. 커밋하지 않은 변경은 건드리지 않고, 충돌은 환경설정의 자동 처리 수준 밖이면 멈춥니다.",
         "commit": "저장소마다 변경을 모두 커밋합니다. pull 과 push 는 하지 않습니다.",
         "push": "이미 만든 커밋만 올립니다. 커밋하지 않은 변경은 건드리지 않습니다.",
         "commit_push": "저장소마다 변경을 모두 커밋한 뒤 push 합니다. pull 은 하지 않습니다.",
@@ -743,7 +744,7 @@ class CloneDialog(QDialog):
 
 
 class JournalDialog(QDialog):
-    """작업 기록: 일괄 작업·저장소별 작업·예약 동기화의 결과를 다시 본다."""
+    """작업 기록: 일괄 작업·저장소별 작업·정기작업의 결과를 다시 본다."""
 
     def __init__(self, parent, home: Path):
         super().__init__(parent)
@@ -784,7 +785,7 @@ class JournalDialog(QDialog):
         for e in entries:
             repo = Path(e.repo)
             name = str(repo.relative_to(self.home)) if self.home in repo.parents else e.repo
-            action = f"{e.action} (예약)" if e.auto else e.action
+            action = f"{e.action} (정기)" if e.auto else e.action
             item = QTreeWidgetItem([e.time, name, action, e.outcome, e.detail])
             item.setData(3, BADGES, [(e.outcome, colors.get(e.outcome, GRAY))])
             item.setToolTip(1, e.repo)
@@ -799,43 +800,67 @@ class JournalDialog(QDialog):
             self._fill()
 
 
-class AutomationDialog(QDialog):
-    """자동화 설정: 자동 새로 고침과 예약 동기화."""
+class SettingsDialog(QDialog):
+    """환경설정: 자동 시작·트레이, 자동 새로 고침, 정기작업, 충돌 자동 처리."""
 
     def __init__(self, parent):
         super().__init__(parent)
-        self.setWindowTitle("자동화")
-        self.setMinimumWidth(560)
+        self.setWindowTitle("환경설정")
+        self.setMinimumWidth(600)
         a = schedule.load()
+        self._autostart = autostart.is_enabled()
+        self.autostart = QCheckBox("컴퓨터를 켜면(로그인하면) 자동으로 시작하기")
+        self.autostart.setChecked(self._autostart)
+        self.tray = QCheckBox("트레이 아이콘에 항상 띄워 두기 (창을 닫아도 계속 실행)")
+        self.tray.setChecked(a.tray)
         self.focus = QCheckBox("창이 다시 앞으로 올 때 저장소 상태를 다시 읽기")
         self.focus.setChecked(a.refresh_on_focus)
         self.remote = QCheckBox("일정 간격마다 원격도 확인하기 (fetch)")
         self.remote.setChecked(a.remote_minutes > 0)
         self.remote_minutes = self._minutes(a.remote_minutes or schedule.Automation().remote_minutes)
-        self.mode = QComboBox()
-        for key, text in schedule.SYNC_MODES.items():
-            self.mode.addItem(text, key)
-        self.mode.setCurrentIndex(self.mode.findData(a.sync_mode))
+        self.mode = self._combo(schedule.SYNC_MODES, a.sync_mode)
         self.sync_minutes = self._minutes(a.sync_minutes)
         self.sync_time = QTimeEdit(QTime.fromString(a.sync_time, "HH:mm"))
         self.sync_time.setDisplayFormat("HH:mm")
-        for w in (self.remote, self.mode):
-            (w.toggled if w is self.remote else w.currentIndexChanged).connect(lambda *_: self._sync_enabled())
+        self.on_start = QCheckBox("프로그램을 시작할 때 실행")
+        self.on_start.setChecked(a.sync_on_start)
+        self.on_quit = QCheckBox("프로그램을 종료할 때 실행")
+        self.on_quit.setChecked(a.sync_on_quit)
+        self.conflict = self._combo(schedule.CONFLICT_LEVELS, a.conflict_auto)
+        self.prefer = self._combo(schedule.CONFLICT_SIDES, a.conflict_prefer)
+        self.remote.toggled.connect(lambda *_: self._sync_enabled())
+        for w in (self.mode, self.conflict):
+            w.currentIndexChanged.connect(lambda *_: self._sync_enabled())
 
+        general = QGroupBox("일반")
+        gl = QFormLayout(general)
+        gl.addRow(self.autostart)
+        gl.addRow(self.tray)
+        gl.addRow(self._note("자동으로 시작할 때는 창을 띄우지 않고 트레이 아이콘만 둡니다. "
+                             "트레이 아이콘의 메뉴에서 창을 열거나 프로그램을 끝냅니다."))
         refresh = QGroupBox("자동 새로 고침")
         rl = QFormLayout(refresh)
         rl.addRow(self.focus)
         rl.addRow(self.remote, self.remote_minutes)
-        sync = QGroupBox("예약 동기화")
+        sync = QGroupBox("정기작업")
         sl = QFormLayout(sync)
-        sl.addRow("실행", self.mode)
+        sl.addRow("반복 실행", self.mode)
         sl.addRow("간격", self.sync_minutes)
         sl.addRow("시각", self.sync_time)
-        note = label("모든 저장소를 pull → 커밋 → push 합니다. 커밋 메시지는 자동으로 붙습니다. "
-                     "프로그램이 켜져 있을 때만 동작하고, 충돌·실패가 있으면 알려 줍니다. "
-                     "결과는 「작업 기록」에 남습니다.", "muted")
-        note.setWordWrap(True)
-        sl.addRow(note)
+        sl.addRow(self.on_start)
+        sl.addRow(self.on_quit)
+        sl.addRow(self._note("모든 저장소를 pull → 커밋 → push 합니다. 커밋 메시지는 자동으로 붙습니다. "
+                             "반복 실행은 프로그램이 켜져 있을 때만 동작하고, 충돌·실패가 있으면 알려 줍니다. "
+                             "종료할 때 실행을 켜면 작업이 끝난 뒤에 프로그램이 꺼집니다. "
+                             "결과는 「작업 기록」에 남습니다."))
+        conflict = QGroupBox("충돌 자동 처리")
+        cl = QFormLayout(conflict)
+        cl.addRow("수준", self.conflict)
+        cl.addRow("우선할 쪽", self.prefer)
+        cl.addRow(self._note("pull·동기화·정기작업에서 난 충돌에 적용합니다. 서로 겹치지 않는 변경은 수준과 상관없이 "
+                             "양쪽 것이 모두 들어갑니다. 2단계부터는 겹친 부분을 「우선할 쪽」 것으로 정하므로 "
+                             "반대쪽 변경이 결과에서 빠집니다(커밋 기록에는 남습니다). "
+                             "수준 밖의 충돌은 지금처럼 멈추고 직접 고르게 합니다."))
         row = QHBoxLayout()
         row.addStretch()
         row.addWidget(button("취소", self.reject))
@@ -843,8 +868,8 @@ class AutomationDialog(QDialog):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(12)
-        lay.addWidget(refresh)
-        lay.addWidget(sync)
+        for box in (general, refresh, sync, conflict):
+            lay.addWidget(box)
         lay.addLayout(row)
         self._sync_enabled()
 
@@ -856,10 +881,25 @@ class AutomationDialog(QDialog):
         box.setValue(value)
         return box
 
+    @staticmethod
+    def _combo(choices: dict[str, str], current: str) -> QComboBox:
+        box = QComboBox()
+        for key, text in choices.items():
+            box.addItem(text, key)
+        box.setCurrentIndex(box.findData(current))
+        return box
+
+    @staticmethod
+    def _note(text: str) -> QLabel:
+        note = label(text, "muted")
+        note.setWordWrap(True)
+        return note
+
     def _sync_enabled(self) -> None:
         self.remote_minutes.setEnabled(self.remote.isChecked())
         self.sync_minutes.setEnabled(self.mode.currentData() == "interval")
         self.sync_time.setEnabled(self.mode.currentData() == "daily")
+        self.prefer.setEnabled(self.conflict.currentData() in ("text", "all"))
 
     def value(self) -> schedule.Automation:
         return schedule.Automation(
@@ -867,9 +907,19 @@ class AutomationDialog(QDialog):
             remote_minutes=self.remote_minutes.value() if self.remote.isChecked() else 0,
             sync_mode=self.mode.currentData(),
             sync_minutes=self.sync_minutes.value(),
-            sync_time=self.sync_time.time().toString("HH:mm"))
+            sync_time=self.sync_time.time().toString("HH:mm"),
+            sync_on_start=self.on_start.isChecked(),
+            sync_on_quit=self.on_quit.isChecked(),
+            tray=self.tray.isChecked(),
+            conflict_auto=self.conflict.currentData(),
+            conflict_prefer=self.prefer.currentData())
 
     def _save(self) -> None:
+        if self.autostart.isChecked() != self._autostart:
+            try:
+                autostart.set_enabled(self.autostart.isChecked())
+            except OSError as e:
+                warn(self, "자동 시작", f"자동 시작 설정을 바꾸지 못했습니다.\n{e}")
+                return
         schedule.save(self.value())
         self.accept()
-

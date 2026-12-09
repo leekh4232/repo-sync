@@ -36,13 +36,17 @@ def main() -> int:
             return 0
         settings.set_home(home)
 
-    from .core import ssh
+    from .core import autostart, ssh
     from .ui.main_window import MainWindow
 
     ssh.load_saved()
 
     window = MainWindow(home)
-    window.show()
+    # 컴퓨터를 켤 때 자동으로 시작한 경우에는 트레이에만 둔다
+    if not (autostart.TRAY_FLAG in sys.argv and window.tray is not None):
+        window.show()
+    if window.automation.sync_on_start:
+        window.run_scheduled_sync()
     return app.exec()
 
 

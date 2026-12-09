@@ -303,3 +303,67 @@ def test_action_pull_only(world):
     r = S.run_action(world.mine, "pull", MSG)
     assert r.outcome is Outcome.SUCCESS and (world.mine / "r.txt").exists()
     assert G.get_status(world.mine).untracked == ["local.txt"]
+
+
+def auto(level, prefer="ours"):
+    from repo_sync.core import schedule
+    schedule.save(schedule.Automation(conflict_auto=level, conflict_prefer=prefer))
+
+
+def test_auto_resolve_safe_only_whitespace(world):
+    """1단계: 공백·줄 끝만 다른 충돌은 스스로 풀고, 내용이 다른 충돌은 멈춘다."""
+    auto("safe")
+    remote_change(world, "a.txt", "one \ntwo\n", "remote edit")
+    commit(world.mine, "a.txt", "one\ntwo\n", "my edit")
+    r = S.sync_repo(world.mine, MSG)
+    assert r.outcome is Outcome.SUCCESS and r.steps == ["pull(충돌 1개 자동 해결)", "push"]
+    assert (world.mine / "a.txt").read_text() == "one\ntwo\n"
+    assert S.load_state(world.mine) is None and G.get_status(world.mine).in_progress is None
+    g(world.other, "pull", "-q")
+    make_conflict(world)
+    r = S.sync_repo(world.mine, MSG)
+    assert r.outcome is Outcome.CONFLICT and r.conflicts == ["a.txt"]
+
+
+def test_auto_resolve_text_prefers_chosen_side_and_keeps_other_changes(world):
+    """2단계: 겹친 부분만 우선할 쪽 것으로 정하고, 겹치지 않은 변경은 양쪽 것이 다 들어간다."""
+    body = "".join(f"line{i}\n" for i in range(20))
+    commit(world.mine, "b.txt", body, "base")
+    g(world.mine, "push", "-q")
+    g(world.other, "pull", "-q")
+    remote_change(world, "b.txt", body.replace("line0\n", "theirs0\n").replace("line19\n", "theirs19\n"))
+    commit(world.mine, "b.txt", body.replace("line0\n", "mine0\n").replace("line10\n", "mine10\n"), "my edit")
+    auto("text", "theirs")
+    r = S.pull_repo(world.mine)
+    assert r.outcome is Outcome.SUCCESS and r.steps == ["pull(충돌 1개 자동 해결)"]
+    text = (world.mine / "b.txt").read_text()
+    assert text.startswith("theirs0\n") and "mine10\n" in text and text.endswith("theirs19\n")
+    assert "<<<<<<<" not in text and not G.get_status(world.mine).dirty
+
+
+def test_auto_resolve_levels_for_delete_and_binary(world):
+    """2단계는 삭제·바이너리 충돌에서 멈추고(풀 수 있는 글 파일은 풀어 둔다), 3단계는 그것까지 정한다."""
+    commit(world.mine, "bin.dat", "a\0b", "bin")
+    commit(world.mine, "gone.txt", "g\n", "gone")
+    g(world.mine, "push", "-q")
+    g(world.other, "pull", "-q")
+    write(world.other, "bin.dat", "their\0s")
+    write(world.other, "a.txt", "theirs\n")
+    g(world.other, "rm", "-q", "gone.txt")
+    g(world.other, "commit", "-q", "-am", "remote")
+    g(world.other, "push", "-q")
+    write(world.mine, "bin.dat", "min\0e")
+    write(world.mine, "a.txt", "mine\n")
+    commit(world.mine, "gone.txt", "g2\n", "mine")
+    auto("text", "ours")
+    r = S.pull_repo(world.mine)
+    assert r.outcome is Outcome.CONFLICT and sorted(r.conflicts) == ["bin.dat", "gone.txt"]
+    assert r.detail == "충돌 파일 2개 (그 밖의 1개는 자동 해결)"
+    assert {f.path: (f.resolved, f.choice) for f in S.conflict_files(world.mine)} == {
+        "a.txt": (True, "auto"), "bin.dat": (False, None), "gone.txt": (False, None)}
+    S.abort_sync(world.mine)
+    auto("all", "theirs")
+    r = S.pull_repo(world.mine)
+    assert r.outcome is Outcome.SUCCESS and r.steps == ["pull(충돌 3개 자동 해결)"]
+    assert (world.mine / "bin.dat").read_bytes() == b"their\0s" and not (world.mine / "gone.txt").exists()
+    assert (world.mine / "a.txt").read_text() == "theirs\n"

@@ -1,9 +1,10 @@
+import sys
 from datetime import datetime
 
 from conftest import g, remote_change, write
 
 from repo_sync.core import git as G
-from repo_sync.core import journal, schedule, settings
+from repo_sync.core import autostart, journal, schedule, settings
 from repo_sync.core import sync as S
 
 
@@ -30,7 +31,13 @@ def test_automation_settings_roundtrip_and_bad_values():
     a = schedule.Automation(False, 0, "daily", 30, "18:30")
     schedule.save(a)
     assert schedule.load() == a and settings.load()["automation"]["sync_time"] == "18:30"
-    for bad in ({"sync_mode": "weekly"}, {"sync_time": "25:99"}, {"sync_minutes": 0}, "nonsense"):
+    b = schedule.Automation(sync_on_start=True, sync_on_quit=True, tray=False, conflict_auto="all",
+                            conflict_prefer="theirs")
+    schedule.save(b)
+    assert schedule.load() == b
+    assert schedule.Automation().tray and schedule.Automation().conflict_auto == "off"
+    for bad in ({"sync_mode": "weekly"}, {"sync_time": "25:99"}, {"sync_minutes": 0}, "nonsense",
+                {"conflict_auto": "max"}, {"conflict_prefer": "both"}):
         settings.save({"automation": bad})
         assert schedule.load() == schedule.Automation()
 
@@ -70,3 +77,27 @@ def test_gitignore_choices_and_add(world):
     G.add_ignore(world.mine, "/build/")  # 두 번 적지 않는다
     assert (world.mine / ".gitignore").read_text() == "node_modules\n/build/\n"
     assert [c.path for c in G.get_status(world.mine).unstaged] == [".gitignore"]
+
+
+def test_autostart_register_and_unregister(tmp_path, monkeypatch):
+    monkeypatch.setattr(autostart, "NAME", "repo-sync-test")  # 실제 등록 항목을 건드리지 않는다
+    monkeypatch.setattr(autostart, "LABEL", "repo-sync-test")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    assert autostart.command()[-1] == autostart.TRAY_FLAG
+    assert not autostart.is_enabled()
+    autostart.set_enabled(True)
+    try:
+        assert autostart.is_enabled()
+        if sys.platform == "darwin":
+            import plistlib
+            plist = plistlib.loads((tmp_path / "Library/LaunchAgents/repo-sync-test.plist").read_bytes())
+            assert plist["RunAtLoad"] and plist["ProgramArguments"] == autostart.command()
+        elif sys.platform == "win32":
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, autostart._RUN_KEY) as key:
+                assert winreg.QueryValueEx(key, "repo-sync-test")[0].endswith(autostart.TRAY_FLAG)
+    finally:
+        autostart.set_enabled(False)
+    assert not autostart.is_enabled()
+    autostart.set_enabled(False)  # 이미 풀려 있어도 오류가 아니다

@@ -1,9 +1,11 @@
 """화면 공통 도구: 백그라운드 실행, diff 보기."""
 from __future__ import annotations
 
-from PySide6.QtCore import QObject, QRectF, QRunnable, Qt, QThreadPool, Signal, Slot
-from PySide6.QtGui import (QColor, QFont, QFontDatabase, QFontMetrics, QGuiApplication, QPainter,
-                           QSyntaxHighlighter, QTextCharFormat)
+import sys
+
+from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, Qt, QThreadPool, Signal, Slot
+from PySide6.QtGui import (QColor, QFont, QFontDatabase, QFontMetrics, QGuiApplication, QIcon, QPainter,
+                           QPen, QPixmap, QPolygonF, QSyntaxHighlighter, QTextCharFormat)
 from PySide6.QtWidgets import (QLabel, QMessageBox, QPlainTextEdit, QPushButton, QStyle,
                                QStyledItemDelegate, QStyleOptionViewItem)
 from pygments.lexers import get_lexer_for_filename
@@ -71,6 +73,30 @@ def button(text: str, slot=None, kind: str = "") -> QPushButton:
     if slot:
         b.clicked.connect(slot)
     return b
+
+def tray_icon() -> QIcon:
+    """트레이 아이콘: 둥근 화살표. 맥은 메뉴 막대 색에 맞춰 칠해지는 단색, 그 밖에는 파란 바탕에 흰 그림."""
+    mac = sys.platform == "darwin"
+    pix = QPixmap(64, 64)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    ink = QColor("black" if mac else "white")
+    if not mac:
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(BLUE)
+        p.drawRoundedRect(QRectF(2, 2, 60, 60), 14, 14)
+    p.setPen(QPen(ink, 7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawArc(QRectF(16, 16, 32, 32), 90 * 16, 270 * 16)  # 12시에서 시계 반대 방향으로 3시까지
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(ink)
+    p.drawPolygon(QPolygonF([QPointF(30, 6), QPointF(30, 26), QPointF(44, 16)]))  # 12시 끝의 화살촉
+    p.end()
+    icon = QIcon(pix)
+    icon.setIsMask(mac)
+    return icon
+
 
 _live: set = set()  # 실행 중인 작업이 수거되지 않게 잡아 둔다
 

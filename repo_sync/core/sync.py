@@ -1,6 +1,7 @@
 """동기화(pull → 커밋 → push)와 충돌 처리.
 
-충돌은 자동으로 풀지 않는다. 병합이 충돌로 멈추면 그 상태로 두고 CONFLICT 를 돌려준다.
+충돌은 기본으로는 자동으로 풀지 않는다. 병합이 충돌로 멈추면 그 상태로 두고 CONFLICT 를 돌려준다.
+환경설정에서 충돌 자동 처리 수준을 올리면 pull 에서 난 충돌을 그 수준까지만 스스로 푼다.
 pull 전 HEAD 는 .git 안의 상태 파일에 적어 두어, 앱을 껐다 켜도 되돌릴 수 있다.
 """
 from __future__ import annotations
@@ -10,12 +11,13 @@ import json
 import os
 import platform
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
 
-from . import journal
+from . import journal, schedule
 from .git import (NET_TIMEOUT, GitError, get_status, git, git_dir, git_run, in_progress,
                   is_binary, skip_reason)
 from .proc import run
@@ -195,8 +197,16 @@ def _pull(repo: Path, message: str | None, steps: list[str]) -> SyncResult | Non
     if kind == "conflict":
         state["files"] = unmerged_files(repo)
         _save_state(repo, state)
-        return SyncResult(repo, Outcome.CONFLICT, f"충돌 파일 {len(state['files'])}개",
-                          steps, state["files"])
+        a = schedule.load()
+        solved = auto_resolve(repo, a.conflict_auto, a.conflict_prefer) if a.conflict_auto != "off" else []
+        left = unmerged_files(repo)
+        if solved and not left:
+            git(repo, "commit", "-q", "--no-edit")
+            _clear_state(repo)
+            steps.append(f"pull(충돌 {len(solved)}개 자동 해결)")
+            return None
+        detail = f"충돌 파일 {len(left)}개" + (f" (그 밖의 {len(solved)}개는 자동 해결)" if solved else "")
+        return SyncResult(repo, Outcome.CONFLICT, detail, steps, left)
     if state["auto_commit"]:
         git(repo, "reset", "--mixed", "-q", state["pre_head"])
         steps.remove("커밋")
@@ -328,7 +338,7 @@ ACTIONS = {
 
 
 def run_action(repo: Path | str, action: str, message: str, auto: bool = False) -> SyncResult:
-    """작업 하나를 하고 결과를 작업 기록에 남긴다. auto 는 예약 동기화가 부른 것."""
+    """작업 하나를 하고 결과를 작업 기록에 남긴다. auto 는 정기작업이 부른 것."""
     if action == "sync":
         result = sync_repo(repo, message)
     elif action == "pull":
@@ -346,7 +356,7 @@ def run_action(repo: Path | str, action: str, message: str, auto: bool = False) 
 
 
 def sync_all(home: Path | str) -> list[SyncResult]:
-    """홈 폴더의 모든 저장소를 동기화한다(예약 동기화). 커밋 메시지는 기본값을 쓴다."""
+    """홈 폴더의 모든 저장소를 동기화한다(정기작업). 커밋 메시지는 기본값을 쓴다."""
     from .git import find_repos
     message = default_commit_message()
     return [run_action(repo, "sync", message, auto=True) for repo in find_repos(home)]
@@ -362,7 +372,7 @@ def fetch_repo(repo: Path | str) -> None:
 class ConflictFile:
     path: str
     resolved: bool
-    choice: str | None  # ours / theirs / manual
+    choice: str | None  # ours / theirs / manual / auto
 
 
 def conflict_files(repo: Path | str) -> list[ConflictFile]:
@@ -414,6 +424,72 @@ def resolve_manual(repo: Path | str, file: str, text: str) -> None:
     target.write_bytes(text.encode("utf-8"))
     git(repo, "add", "--", file)
     _remember_choice(repo, file, "manual")
+
+
+def _stages(repo: Path | str, file: str) -> dict[int, tuple[str, str]]:
+    """충돌 파일의 단계별 (모드, sha). 1=공통 조상, 2=내 것, 3=원격 것."""
+    out = {}
+    for line in git(repo, "ls-files", "-u", "-z", "--", file).split("\0"):
+        if line:
+            mode, sha, stage = line.split("\t", 1)[0].split()
+            out[int(stage)] = (mode, sha)
+    return out
+
+
+def _hunk_merge(repo: Path | str, stages: dict[int, tuple[str, str]]) -> dict[str, bytes] | None:
+    """겹친 부분만 한쪽 것으로 정한 병합 결과 {"ours": …, "theirs": …}. 겹치지 않은 변경은 양쪽 것이 다 들어간다.
+
+    양쪽에 다 있는 글 파일끼리의 충돌이 아니면(바이너리, 한쪽에서 삭제 등) None.
+    """
+    if any(n not in stages or stages[n][0] not in ("100644", "100755") for n in (2, 3)):
+        return None
+    blobs = {n: git_run(repo, "cat-file", "blob", stages[n][1]).out for n in stages}
+    if any(is_binary(data) for data in blobs.values()):
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = []
+        for name, data in (("ours", blobs[2]), ("base", blobs.get(1, b"")), ("theirs", blobs[3])):
+            paths.append(str(Path(tmp) / name))
+            Path(paths[-1]).write_bytes(data)
+        out = {}
+        for side in ("ours", "theirs"):
+            r = git_run(repo, "merge-file", "-p", f"--{side}", *paths)
+            if not r.ok:
+                return None
+            out[side] = r.out
+    return out
+
+
+def _loose(data: bytes) -> bytes:
+    """줄 끝 공백과 줄바꿈 종류를 무시하고 견주기 위한 모양."""
+    return b"\n".join(line.rstrip() for line in data.splitlines())
+
+
+def auto_resolve(repo: Path | str, level: str, prefer: str) -> list[str]:
+    """충돌 파일을 level 까지만 스스로 풀고, 푼 파일을 돌려준다. 못 푼 파일은 충돌 상태로 남는다.
+
+    safe: 겹친 부분이 공백·줄 끝만 다른 글 파일
+    text: 글 파일은 모두. 겹친 부분을 prefer(ours / theirs) 쪽 것으로 정한다
+    all:  바이너리나 한쪽에서 지운 파일도 prefer 쪽 것으로 정한다
+    """
+    solved = []
+    for file in unmerged_files(repo):
+        merged = _hunk_merge(repo, _stages(repo, file))
+        if merged is None:
+            if level != "all":
+                continue
+            resolve_with(repo, file, prefer)
+        else:
+            if level == "safe" and _loose(merged["ours"]) != _loose(merged["theirs"]):
+                continue
+            data = merged["ours" if level == "safe" else prefer]
+            if b"\r\n" in (read_side(repo, file, "result") or b"") and b"\r\n" not in data:
+                data = data.replace(b"\n", b"\r\n")  # 작업 폴더의 줄바꿈 방식을 지킨다
+            (Path(repo) / file).write_bytes(data)
+            git(repo, "add", "--", file)
+            _remember_choice(repo, file, "auto")
+        solved.append(file)
+    return solved
 
 
 def decode_for_view(data: bytes | None) -> tuple[str, bool]:

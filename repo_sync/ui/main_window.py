@@ -1,13 +1,15 @@
 """주 창."""
 from __future__ import annotations
 
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QInputDialog, QLineEdit, QMainWindow,
-                               QMessageBox, QSizePolicy, QSplitter, QVBoxLayout, QWidget)
+                               QMenu, QMessageBox, QProgressDialog, QSizePolicy, QSplitter, QSystemTrayIcon,
+                               QVBoxLayout, QWidget)
 
 from .. import __version__
 from ..core import git as G
@@ -18,8 +20,8 @@ from ..core import settings
 from ..core import ssh as SSH
 from ..core import sync as S
 from ..core.sync import Outcome
-from .common import button, label, run_async, warn
-from .dialogs import (AutomationDialog, CloneDialog, ConflictDialog, CreateDialog, JournalDialog, SshDialog,
+from .common import button, label, run_async, tray_icon, warn
+from .dialogs import (CloneDialog, ConflictDialog, CreateDialog, JournalDialog, SettingsDialog, SshDialog,
                       SyncDialog)
 from .explorer import Explorer
 from .repo_panel import RepoPanel
@@ -42,8 +44,8 @@ class MainWindow(QMainWindow):
         head.addSpacing(6)
         head.addWidget(self.home_label, 1)
         for text, tip, slot, kind in (
-            ("작업 기록", "일괄 작업·저장소별 작업·예약 동기화의 결과 다시 보기", self.open_journal, ""),
-            ("자동화", "자동 새로 고침과 예약 동기화 설정", self.open_automation, ""),
+            ("작업 기록", "일괄 작업·저장소별 작업·정기작업의 결과 다시 보기", self.open_journal, ""),
+            ("환경설정", "자동 시작·트레이, 자동 새로 고침, 정기작업, 충돌 자동 처리 설정", self.open_settings, ""),
             ("SSH 키", "SSH 키(인증서)를 만들거나 사용할 키를 지정", self.open_ssh, ""),
             ("홈 폴더 변경", "관리할 홈 폴더를 바꿈", self.choose_home, ""),
             ("새로 고침", "홈 폴더를 다시 훑고, 모든 저장소를 fetch 해 원격과의 앞섬·뒤처짐도 새로 계산",
@@ -93,6 +95,13 @@ class MainWindow(QMainWindow):
         self._timer.start()
         QApplication.instance().applicationStateChanged.connect(self._app_state_changed)
 
+        # 트레이: 창을 닫아도 프로그램은 트레이에 남아 정기작업을 계속한다
+        self.tray: QSystemTrayIcon | None = None
+        self._quitting = False
+        self._started = datetime.now()
+        QApplication.instance().setQuitOnLastWindowClosed(False)  # 끝내는 것은 quit() 이 맡는다
+        self._apply_tray()
+
     # ------------------------------------------------------------ 홈 폴더와 훑기
 
     def _apply_home(self) -> None:
@@ -134,14 +143,86 @@ class MainWindow(QMainWindow):
         elif self.panel.repo and self.explorer.statuses[self.panel.repo] != self.panel.status:
             self.panel.reload()  # 보고 있는 저장소의 상태가 달라졌을 때만 오른쪽도 다시 읽는다
 
+    # ------------------------------------------------------------ 트레이와 종료
+
+    def _apply_tray(self) -> None:
+        """설정에 맞춰 트레이 아이콘을 두거나 없앤다."""
+        want = self.automation.tray and QSystemTrayIcon.isSystemTrayAvailable()
+        if want and self.tray is None:
+            menu = QMenu(self)
+            menu.addAction("창 열기", self.show_window)
+            menu.addAction("지금 정기작업 실행", self.run_scheduled_sync)
+            menu.addSeparator()
+            menu.addAction("종료", self.quit)
+            self.tray = QSystemTrayIcon(tray_icon(), self)
+            self.tray.setToolTip("repo-sync")
+            self.tray.setContextMenu(menu)
+            self.tray.activated.connect(self._tray_activated)
+            self.tray.show()
+        elif not want and self.tray is not None:
+            self.tray.hide()
+            self.tray.deleteLater()
+            self.tray = None
+            self.show_window()  # 트레이가 없으면 숨은 창을 다시 열 길이 없다
+
+    def _tray_activated(self, reason) -> None:
+        # 맥은 아이콘을 누르면 메뉴가 열리므로 창은 메뉴에서 연다
+        if sys.platform != "darwin" and reason in (QSystemTrayIcon.ActivationReason.Trigger,
+                                                   QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.show_window()
+
+    def show_window(self) -> None:
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def closeEvent(self, event) -> None:
+        if self._quitting:
+            event.accept()
+            return
+        event.ignore()
+        if self.tray is not None:
+            self.hide()  # 트레이에 남는다
+        else:
+            self.quit()
+
+    def quit(self) -> None:
+        """프로그램을 끝낸다. 종료할 때 정기작업을 하게 해 두었으면 그것을 마친 뒤에 끝낸다."""
+        if self._quitting:
+            return
+        self._quitting = True
+        if not self.automation.sync_on_quit or self._auto_syncing:
+            QApplication.quit()
+            return
+        self._quit_box = QProgressDialog("종료하기 전에 정기작업을 하는 중…", "", 0, 0,
+                                         self if self.isVisible() else None)
+        self._quit_box.setWindowTitle("repo-sync")
+        self._quit_box.setCancelButton(None)
+        self._quit_box.setMinimumDuration(0)
+        self._quit_box.setWindowModality(Qt.WindowModality.ApplicationModal)
+        self._quit_box.show()
+        home = self.home
+        run_async(lambda: S.sync_all(home), self._quit_sync_done, self._quit_sync_done)
+
+    def _quit_sync_done(self, _result) -> None:
+        self._quit_box.close()
+        QApplication.quit()
+
     # ------------------------------------------------------------ 자동화
 
     def _idle(self) -> bool:
-        """자동 작업을 끼워 넣어도 되는지. 대화 상자가 떠 있거나 예약 동기화 중이면 미룬다."""
+        """자동 작업을 끼워 넣어도 되는지. 대화 상자가 떠 있거나 정기작업 중이면 미룬다."""
         return not self._auto_syncing and QApplication.activeModalWidget() is None
 
     def _app_state_changed(self, state) -> None:
         now = datetime.now()
+        # 맥: 창을 닫아 숨겨 둔 채 Dock 아이콘을 누르면 창을 다시 연다.
+        # 시작 직후의 활성화는 건너뛴다(트레이로만 시작했을 때 창이 뜨지 않게)
+        if (state == Qt.ApplicationState.ApplicationActive and sys.platform == "darwin"
+                and self.tray is not None and not self.isVisible() and not self._quitting
+                and (now - self._started).total_seconds() >= 3):
+            self.show_window()
         if (state == Qt.ApplicationState.ApplicationActive and self.automation.refresh_on_focus
                 and self._idle() and (now - self._last_focus_refresh).total_seconds() >= 5):
             self._last_focus_refresh = now
@@ -161,8 +242,10 @@ class MainWindow(QMainWindow):
             self.refresh(fetch=True)
 
     def run_scheduled_sync(self) -> None:
+        if self._auto_syncing or self._quitting:
+            return
         self._auto_syncing = True
-        self.statusBar().showMessage("예약 동기화를 하는 중…")
+        self.statusBar().showMessage("정기작업을 하는 중…")
         home = self.home
         run_async(lambda: S.sync_all(home), self._scheduled_sync_done,
                   lambda msg: self._scheduled_sync_done([], msg))
@@ -172,12 +255,15 @@ class MainWindow(QMainWindow):
         self.refresh()
         counts = {o: sum(r.outcome is o for r in results) for o in Outcome}
         summary = " · ".join(f"{o.value} {counts[o]}" for o in Outcome)
-        self.statusBar().showMessage(f"예약 동기화 끝 — {summary}")
+        self.statusBar().showMessage(f"정기작업 끝 — {summary}")
         if not (error or counts[Outcome.CONFLICT] or counts[Outcome.FAILED]):
             return
+        text = error or f"정기작업에서 손볼 저장소가 있습니다.\n{summary}"
+        if self.tray is not None and not self.isVisible():
+            self.tray.showMessage("repo-sync 정기작업", text, QSystemTrayIcon.MessageIcon.Warning)
+            return
         QApplication.alert(self)
-        box = QMessageBox(QMessageBox.Icon.Warning, "예약 동기화",
-                          error or f"예약 동기화에서 손볼 저장소가 있습니다.\n{summary}", parent=self)
+        box = QMessageBox(QMessageBox.Icon.Warning, "정기작업", text, parent=self)
         show = box.addButton("작업 기록 보기", QMessageBox.ButtonRole.AcceptRole)
         box.addButton("닫기", QMessageBox.ButtonRole.RejectRole)
         show.clicked.connect(self.open_journal)
@@ -187,10 +273,11 @@ class MainWindow(QMainWindow):
     def open_journal(self) -> None:
         JournalDialog(self, self.home).exec()
 
-    def open_automation(self) -> None:
-        if AutomationDialog(self).exec():
+    def open_settings(self) -> None:
+        if SettingsDialog(self).exec():
             self.automation = schedule.load()
             self._sync_checked = self._last_remote = datetime.now()
+            self._apply_tray()
 
     def _show_summary(self) -> None:
         sts = list(self.explorer.statuses.values())
