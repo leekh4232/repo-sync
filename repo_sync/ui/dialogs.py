@@ -5,7 +5,7 @@ import shutil
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTime, QUrl, Signal
+from PySide6.QtCore import Qt, QTime, QUrl
 from PySide6.QtGui import QBrush, QDesktopServices
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel,
@@ -802,16 +802,13 @@ class JournalDialog(QDialog):
             self._fill()
 
 
-class SettingsPanel(QWidget):
-    """환경설정: 자동 시작·트레이, 자동 새로 고침, 정기작업, 충돌 자동 처리, 업데이트.
+class SettingsDialog(QDialog):
+    """환경설정: 자동 시작·트레이, 자동 새로 고침, 정기작업, 충돌 자동 처리, 업데이트."""
 
-    따로 뜨는 창이 아니라 주 창 안에 들어가는 화면이다. 창이 작으면 항목을 스크롤해서 본다.
-    """
-
-    closed = Signal(bool)  # 저장하고 닫았으면 참, 취소했으면 거짓
-
-    def __init__(self, window):
-        super().__init__()
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("환경설정")
+        self.resize(680, 620)  # 항목이 창보다 길면 스크롤한다. 작은 화면에서도 창이 화면을 넘지 않는다
         a = schedule.load()
         self._autostart = autostart.is_enabled()
         self.autostart = QCheckBox("컴퓨터를 켜면(로그인하면) 자동으로 시작하기")
@@ -872,33 +869,31 @@ class SettingsPanel(QWidget):
         ul = QFormLayout(update)
         check = QHBoxLayout()
         check.addWidget(self.update_check, 1)
-        check.addWidget(button("지금 확인", lambda: window.check_update(manual=True)))
+        check.addWidget(button("지금 확인", lambda: parent.check_update(manual=True)))
         ul.addRow(check)
-        ul.addRow(self._note(f"지금 버전은 {window.version} 입니다. 새 버전이 나오면 창으로 알리고, "
+        ul.addRow(self._note(f"지금 버전은 {parent.version} 입니다. 새 버전이 나오면 창으로 알리고, "
                              "「지금 업데이트」를 누르면 받아서 바꾼 뒤 다시 엽니다."))
         row = QHBoxLayout()
         row.addStretch()
-        row.addWidget(button("취소", lambda: self.closed.emit(False)))
+        row.addWidget(button("취소", self.reject))
         row.addWidget(button("저장", self._save, "primary"))
         body = QWidget()
         bl = QVBoxLayout(body)
         bl.setContentsMargins(0, 0, 12, 0)
         bl.setSpacing(12)
         for box in (general, refresh, sync, conflict, update):
-            box.setMaximumWidth(760)  # 넓은 창에서 입력 칸이 끝까지 늘어나지 않게
             bl.addWidget(box)
         bl.addStretch()
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setWidget(body)
-        # 스크롤 영역이 제 바탕색을 칠하지 않게 해 주 창의 바탕이 그대로 보이게 한다
+        # 스크롤 영역이 제 바탕색을 칠하지 않게 해 창의 바탕이 그대로 보이게 한다
         self.scroll.viewport().setAutoFillBackground(False)
         body.setAutoFillBackground(False)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(12)
-        lay.addWidget(label("환경설정", "title"))
         lay.addWidget(self.scroll, 1)
         lay.addLayout(row)
         self._sync_enabled()
@@ -953,7 +948,7 @@ class SettingsPanel(QWidget):
                 warn(self, "자동 시작", f"자동 시작 설정을 바꾸지 못했습니다.\n{e}")
                 return
         schedule.save(self.value())
-        self.closed.emit(True)
+        self.accept()
 
 
 class UpdateDialog(QDialog):

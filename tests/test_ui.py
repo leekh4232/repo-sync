@@ -6,7 +6,7 @@ from conftest import commit, g, remote_change, write
 
 pytest.importorskip("PySide6")
 from PySide6.QtCore import QThreadPool, Qt  # noqa: E402
-from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from repo_sync.core import git as G  # noqa: E402
 from repo_sync.core import github as GH  # noqa: E402
@@ -605,7 +605,7 @@ def test_settings_dialog_and_scheduled_sync(window, world, monkeypatch):
     calls = []
     monkeypatch.setattr(autostart, "is_enabled", lambda: False)
     monkeypatch.setattr(autostart, "set_enabled", calls.append)
-    d = dialogs.SettingsPanel(window)
+    d = dialogs.SettingsDialog(window)
     assert d.focus.isChecked() and d.remote.isChecked() and d.mode.currentData() == "off"
     assert d.tray.isChecked() and not d.autostart.isChecked()  # 트레이는 기본으로 켜져 있다
     assert not d.on_start.isChecked() and not d.on_quit.isChecked()
@@ -617,7 +617,7 @@ def test_settings_dialog_and_scheduled_sync(window, world, monkeypatch):
     assert d.sync_minutes.isEnabled() and not d.remote_minutes.isEnabled()
     d._save()
     assert schedule.load() == schedule.Automation(True, 0, "interval", 30, "09:00") and calls == []
-    d = dialogs.SettingsPanel(window)
+    d = dialogs.SettingsDialog(window)
     d.autostart.setChecked(True)
     d.on_start.setChecked(True)
     d.on_quit.setChecked(True)
@@ -804,36 +804,23 @@ def test_check_update_is_quiet_on_start_and_tells_on_manual(window, monkeypatch)
     assert opened == ["9.9.9"]
 
 
-def test_settings_open_inside_main_window(window, monkeypatch):
-    """환경설정은 따로 뜨는 창이 아니라 주 창 안에서 열리고, 창이 작으면 스크롤된다."""
-    from repo_sync.core import autostart, schedule
+def test_settings_dialog_scrolls(window, monkeypatch):
+    """환경설정 창은 정해진 크기로 뜨고, 항목이 창보다 길면 스크롤해서 본다."""
+    from repo_sync.core import autostart
     monkeypatch.setattr(autostart, "is_enabled", lambda: False)
-    repos = window.stack.currentWidget()
-    window.open_settings()
-    panel = window.settings_panel
-    assert window.stack.currentWidget() is panel and not panel.isWindow()
-    window.open_settings()  # 열려 있을 때 다시 눌러도 하나만 둔다
-    assert window.settings_panel is panel and window.stack.count() == 2
-    window.resize(900, 420)
-    window.show()
+    d = dialogs.SettingsDialog(window)
+    assert d.isWindow() and d.height() <= 620
+    d.show()
     QApplication.processEvents()
-    assert panel.scroll.verticalScrollBar().maximum() > 0  # 다 보이지 않으면 스크롤할 수 있다
-    panel.tray.setChecked(False)
-    [cancel] = [b for b in panel.findChildren(QPushButton) if b.text() == "취소"]
-    cancel.click()
-    assert window.stack.currentWidget() is repos and window.settings_panel is None
-    assert schedule.load().tray and window.automation.tray  # 취소하면 저장하지 않는다
-    window.open_settings()
-    window.settings_panel.focus.setChecked(False)
-    window.settings_panel._save()
-    assert window.stack.currentWidget() is repos and window.stack.count() == 1
-    assert window.automation.refresh_on_focus is False
+    assert d.scroll.verticalScrollBar().maximum() > 0
+    assert d.scroll.horizontalScrollBar().maximum() == 0  # 가로로는 넘치지 않는다
+    d.close()
 
 
 def test_settings_dialog_saves_update_check(window):
     from repo_sync.core import schedule
     assert schedule.load().update_check is True
-    d = dialogs.SettingsPanel(window)
+    d = dialogs.SettingsDialog(window)
     d.update_check.setChecked(False)
     d._save()
     assert schedule.load().update_check is False
