@@ -1,10 +1,10 @@
-"""오른쪽 패널: 고른 저장소의 변경·히스토리·브랜치·Pages·릴리스·파일 보기."""
+"""오른쪽 패널: 고른 저장소의 변경·히스토리·브랜치·Pages·릴리스·Actions·파일 보기."""
 from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QFont
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QBrush, QDesktopServices, QFont
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog,
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit,
                                QPushButton, QSplitter,
@@ -16,7 +16,7 @@ from ..core import github as GH
 from ..core import journal
 from ..core import sync as S
 from ..core.sync import Outcome
-from .common import TextView, button, label, run_async, warn
+from .common import GRAY, GREEN, ORANGE, RED, TextView, button, label, run_async, warn
 
 _DATA = Qt.ItemDataRole.UserRole
 _CODE_LABEL = {"M": "수정", "A": "추가", "D": "삭제", "R": "이름 변경", "C": "복사",
@@ -909,6 +909,177 @@ class ReleaseTab(QWidget):
         self._fetch()
 
 
+class ActionsTab(QWidget):
+    """GitHub Actions: 최근 실행을 보고, 진행 중인 실행을 따라가고, 실패한 로그를 보고, 다시 돌린다."""
+
+    POLL_MS = 15_000  # 진행 중인 실행이 있을 때 다시 읽는 간격
+    COLORS = {"성공": GREEN, "실패": RED, "시간 초과": RED, "시작 실패": RED, "진행 중": ORANGE, "대기 중": ORANGE}
+
+    def __init__(self):
+        super().__init__()
+        self.repo: Path | None = None
+        self.slug: str | None = None
+        self.gh_state: tuple[bool, str] | None = None  # None 이면 아직 확인 중
+        self.runs: list[GH.Run] = []
+        self._detail_of: int | None = None  # 아래에 보여 주고 있는 실행
+        self.notice = label(name="notice")
+        self.notice.setWordWrap(True)
+        self.state_label = label(name="muted")
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["상태", "워크플로", "제목", "브랜치", "시작", "걸린 시간"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setUniformRowHeights(True)
+        for col, width in enumerate([90, 150, 330, 110, 110]):
+            self.tree.setColumnWidth(col, width)
+        self.tree.currentItemChanged.connect(lambda *_: self._selected())
+        self.tree.itemDoubleClicked.connect(lambda *_: self.open_selected())
+        self.detail = TextView()
+        self.rerun_failed_btn = button("실패한 작업만 다시 실행", lambda: self._ask_rerun(True))
+        self.rerun_btn = button("전체 다시 실행", lambda: self._ask_rerun(False))
+        self.timer = QTimer(self)
+        self.timer.setInterval(self.POLL_MS)
+        self.timer.timeout.connect(self._poll)
+
+        top = QHBoxLayout()
+        top.addWidget(label("최근 실행", "section"))
+        top.addWidget(self.state_label, 1)
+        for b in (self.rerun_failed_btn, self.rerun_btn, button("브라우저에서 열기", self.open_selected),
+                  button("다시 읽기", self._fetch)):
+            top.addWidget(b)
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.addWidget(self.tree)
+        split.addWidget(self.detail)
+        split.setSizes([320, 260])
+        self.form = QWidget()
+        fl = QVBoxLayout(self.form)
+        fl.setContentsMargins(0, 0, 0, 0)
+        fl.addLayout(top)
+        fl.addWidget(split, 1)
+        lay = QVBoxLayout(self)
+        lay.addWidget(self.notice)
+        lay.addWidget(self.form, 1)
+
+    def load(self, repo: Path, _st: G.RepoStatus) -> None:
+        if repo != self.repo:
+            self.runs, self._detail_of = [], None
+            self.tree.clear()
+            self.detail.clear()
+        self.repo = repo
+        self.slug = GH.repo_slug(repo)
+        problem = ""
+        if self.gh_state is None:
+            problem = "gh CLI 상태를 확인하는 중입니다…"
+        elif not self.gh_state[0]:
+            problem = self.gh_state[1]
+        elif not self.slug:
+            problem = "이 저장소의 origin 이 GitHub 저장소가 아니어서 Actions 를 볼 수 없습니다."
+        self.notice.setText(problem)
+        self.notice.setVisible(bool(problem))
+        self.form.setVisible(not problem)
+        if problem:
+            self.timer.stop()
+            return
+        self._fetch()
+
+    def _fetch(self) -> None:
+        slug = self.slug
+        self.state_label.setText("읽는 중…")
+        self.state_label.setToolTip("")
+        run_async(lambda: GH.run_list(slug), lambda runs: self._show(slug, runs),
+                  lambda msg: self._failed(slug, msg))
+
+    def _poll(self) -> None:
+        if self.isVisible() and self.slug:
+            self._fetch()  # 다른 탭을 보는 동안에는 묻지 않는다
+
+    def _run(self) -> GH.Run | None:
+        item = self.tree.currentItem()
+        return item.data(0, _DATA) if item else None
+
+    def _show(self, slug: str, runs: list[GH.Run]) -> None:
+        if slug != self.slug:
+            return  # 그사이 다른 저장소를 고름
+        before = {r.id: r for r in self.runs}
+        chosen = self._run()
+        self.runs = runs
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        for r in runs:
+            item = QTreeWidgetItem([r.state, r.workflow, r.title, r.branch, r.started, r.duration()])
+            item.setData(0, _DATA, r)
+            item.setForeground(0, QBrush(self.COLORS.get(r.state, GRAY)))
+            self.tree.addTopLevelItem(item)
+            if chosen and r.id == chosen.id:
+                self.tree.setCurrentItem(item)
+        if runs and self.tree.currentItem() is None:
+            self.tree.setCurrentItem(self.tree.topLevelItem(0))
+        self.tree.blockSignals(False)
+        running = sum(not r.done for r in runs)
+        self.state_label.setText(f"{len(runs)}개" + (f" · 진행 중 {running}개 — {self.POLL_MS // 1000}초마다 다시 읽습니다"
+                                                    if running else "") if runs else "아직 실행이 없습니다")
+        self.timer.start() if running else self.timer.stop()
+        now = self._run()
+        old = before.get(now.id) if now else None
+        if now and (self._detail_of != now.id or not old or (old.status, old.conclusion) != (now.status, now.conclusion)
+                    or not now.done):
+            self._load_detail()  # 고른 실행이 바뀌었거나 아직 돌고 있을 때만 자세한 내용을 다시 읽는다
+        self._sync_buttons()
+
+    def _failed(self, slug: str, message: str) -> None:
+        if slug != self.slug:
+            return
+        # 저절로 다시 읽다가 난 실패일 수 있으므로 창을 띄워 하던 일을 막지 않는다
+        self.timer.stop()
+        self.state_label.setText("읽기 실패: " + (message.strip().splitlines() or [""])[0])
+        self.state_label.setToolTip(message)
+
+    def _sync_buttons(self) -> None:
+        r = self._run()
+        self.rerun_btn.setEnabled(bool(r and r.done))
+        self.rerun_failed_btn.setEnabled(bool(r and r.done and r.conclusion not in ("success", "skipped")))
+
+    def _selected(self) -> None:
+        self._sync_buttons()
+        self._load_detail()
+
+    def _load_detail(self) -> None:
+        r, slug = self._run(), self.slug
+        if r is None:
+            self.detail.clear()
+            return
+        if self._detail_of != r.id:
+            self.detail.setPlainText("읽는 중…")
+        self._detail_of = r.id
+
+        def show(text: str) -> None:
+            if slug == self.slug and self._detail_of == r.id:
+                bar = self.detail.verticalScrollBar()
+                pos = bar.value()
+                self.detail.setPlainText(text)
+                bar.setValue(pos)
+
+        run_async(lambda: GH.run_detail(slug, r.id), show, lambda msg: show(f"읽기 실패: {msg}"))
+
+    def open_selected(self) -> None:
+        r = self._run()
+        QDesktopServices.openUrl(QUrl(r.url if r and r.url else f"https://github.com/{self.slug}/actions"))
+
+    def _ask_rerun(self, failed_only: bool) -> None:
+        r = self._run()
+        if r is None:
+            return
+        what = "실패한 작업만" if failed_only else "모든 작업을"
+        if QMessageBox.question(self, "다시 실행", f"「{r.workflow}」 {r.title}\n{what} 다시 실행할까요?"
+                                ) == QMessageBox.StandardButton.Yes:
+            self.rerun(failed_only)
+
+    def rerun(self, failed_only: bool = False) -> None:
+        r, slug = self._run(), self.slug
+        self.state_label.setText("다시 실행을 요청하는 중…")
+        run_async(lambda: GH.run_rerun(slug, r.id, failed_only), lambda _none: self._fetch(),
+                  lambda msg: (self._fetch(), warn(self, "다시 실행", msg)))
+
+
 class FileVersionWindow(QDialog):
     """어느 한 시점의 파일 내용을 소스 색을 입혀 보여 주는 창."""
 
@@ -1152,10 +1323,11 @@ class RepoPanel(QWidget):
         self.branches = BranchTab()
         self.pages = PagesTab()
         self.releases = ReleaseTab()
+        self.actions = ActionsTab()
         self.file = FileTab()
         self.tabs = QTabWidget()
         for tab, text in ((self.changes, "변경 사항"), (self.history, "히스토리"),
-                           (self.branches, "브랜치"), (self.pages, "GitHub Pages"), (self.releases, "릴리스"),
+                           (self.branches, "브랜치"), (self.pages, "GitHub Pages"), (self.releases, "릴리스"), (self.actions, "Actions"),
                            (self.file, "파일 히스토리")):
             self.tabs.addTab(tab, text)
         self.tabs.currentChanged.connect(lambda _i: self._load_tab())
@@ -1182,8 +1354,8 @@ class RepoPanel(QWidget):
         lay.addWidget(self.stack)
 
     def set_gh_state(self, state: tuple[bool, str]) -> None:
-        self.pages.gh_state = self.releases.gh_state = state
-        if self.repo and self.tabs.currentWidget() in (self.pages, self.releases):
+        self.pages.gh_state = self.releases.gh_state = self.actions.gh_state = state
+        if self.repo and self.tabs.currentWidget() in (self.pages, self.releases, self.actions):
             self._load_tab()
 
     def set_repo(self, repo: Path | None) -> None:

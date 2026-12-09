@@ -36,6 +36,22 @@ class FakeGh:
             if method == "DELETE":
                 self.pages = None
                 return Result(0, b"", "")
+        if args[:2] == ["run", "list"]:
+            return Result(0, json.dumps([
+                {"databaseId": 12, "workflowName": "build", "displayTitle": "기능 추가", "headBranch": "main",
+                 "event": "push", "status": "in_progress", "conclusion": "", "createdAt": "2026-12-09T01:00:00Z",
+                 "updatedAt": "2026-12-09T01:00:30Z", "url": "https://github.com/me/site/actions/runs/12"},
+                {"databaseId": 11, "workflowName": "build", "displayTitle": "v0.1.0", "headBranch": "v0.1.0",
+                 "event": "push", "status": "completed", "conclusion": "failure",
+                 "createdAt": "2026-12-08T13:00:00Z", "updatedAt": "2026-12-08T13:05:38Z", "url": ""}]).encode(), "")
+        if args[:2] == ["run", "view"] and "--log-failed" in args:
+            return Result(0, "\n".join(f"줄 {i}" for i in range(GH.LOG_TAIL + 50)).encode(), "")
+        if args[:2] == ["run", "view"]:
+            return Result(0, json.dumps({"jobs": [
+                {"name": "build (macos-latest)", "status": "completed", "conclusion": "success", "steps": []},
+                {"name": "build (windows-latest)", "status": "completed", "conclusion": "failure", "steps": [
+                    {"name": "의존성 설치", "conclusion": "success"}, {"name": "테스트", "conclusion": "failure"}]},
+                {"name": "release", "status": "queued", "conclusion": "", "steps": []}]}).encode(), "")
         if args[:2] == ["release", "list"]:
             return Result(0, json.dumps([
                 {"tagName": "v0.2.0", "name": "둘째", "isDraft": False, "isPrerelease": False, "isLatest": True,
@@ -234,3 +250,26 @@ def test_release_create_tags_head_pushes_and_calls_gh(world, monkeypatch, tmp_pa
     gh.fail = "HTTP 422"
     with pytest.raises(GH.GitHubError, match="올렸지만 릴리스를 만들지 못했습니다"):
         GH.release_create(world.mine, "me/site", "v3.0.0")
+
+
+def test_actions_run_list_detail_and_rerun(monkeypatch):
+    from datetime import datetime, timezone
+    gh = FakeGh(monkeypatch)
+    running, failed = GH.run_list("me/site")
+    assert (running.id, running.workflow, running.title, running.branch, running.state, running.done) == (
+        12, "build", "기능 추가", "main", "진행 중", False)
+    assert running.duration(datetime(2026, 12, 9, 1, 2, 5, tzinfo=timezone.utc)) == "2분 5초"  # 지금까지 흐른 시간
+    assert (failed.state, failed.done, failed.duration()) == ("실패", True, "5분 38초")
+    assert running.started == f"{datetime(2026, 12, 9, 1, 0, tzinfo=timezone.utc).astimezone():%m-%d %H:%M}"
+    text = GH.run_detail("me/site", 11).splitlines()
+    assert text[:4] == ["✔ build (macos-latest) — 성공", "✘ build (windows-latest) — 실패",
+                        "    ✘ 실패한 단계: 테스트", "· release — 대기 중"]
+    assert text[5] == f"── 실패한 단계의 로그 (끝 {GH.LOG_TAIL}줄) ──" and text[-1] == f"줄 {GH.LOG_TAIL + 49}"
+    assert len(text) == 6 + GH.LOG_TAIL
+    GH.run_rerun("me/site", 11, failed_only=True)
+    assert gh.calls[-1][0] == ["run", "rerun", "11", "--repo", "me/site", "--failed"]
+    GH.run_rerun("me/site", 11)
+    assert gh.calls[-1][0] == ["run", "rerun", "11", "--repo", "me/site"]
+    gh.fail = "HTTP 403"
+    with pytest.raises(GH.GitHubError):
+        GH.run_list("me/site")

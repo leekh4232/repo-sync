@@ -204,6 +204,52 @@ def test_release_tab_lists_and_creates(window, world, monkeypatch):
     assert tab.title.text() == "" and tab.files.count() == 0  # 만든 뒤에는 입력을 비운다
 
 
+def test_actions_tab_follows_runs_and_reruns(window, world, monkeypatch):
+    def run(i, status, conclusion=""):
+        return GH.Run(i, "build", f"실행 {i}", "main", "push", status, conclusion,
+                      "2026-12-09T01:00:00Z", "2026-12-09T01:04:00Z", f"https://example.com/{i}")
+
+    state = {"runs": [run(2, "in_progress"), run(1, "completed", "failure")], "details": [], "reruns": []}
+    monkeypatch.setattr(GH, "run_list", lambda slug: list(state["runs"]))
+    monkeypatch.setattr(GH, "run_detail", lambda slug, i: state["details"].append(i) or f"실행 {i} 의 작업")
+    monkeypatch.setattr(GH, "run_rerun", lambda slug, i, failed_only=False: state["reruns"].append((i, failed_only)))
+    g(world.mine, "remote", "set-url", "origin", "git@github.com:me/site.git")
+    window.panel.set_gh_state((True, ""))
+    window.show()
+    tab = window.panel.actions
+    window.explorer.tree.setCurrentItem(top(window))
+    window.panel.tabs.setCurrentWidget(tab)
+    wait(lambda: tab.detail.toPlainText() == "실행 2 의 작업")
+    assert [tab.tree.topLevelItem(i).text(0) for i in range(2)] == ["진행 중", "실패"]
+    assert "진행 중 1개" in tab.state_label.text() and tab.timer.isActive()  # 도는 실행이 있으면 따라간다
+    assert not tab.rerun_btn.isEnabled()  # 아직 도는 실행은 다시 돌릴 수 없다
+    # 실행이 끝나면 다음 확인에서 상태가 바뀌고, 더는 묻지 않는다
+    state["runs"][0] = run(2, "completed", "success")
+    tab._poll()
+    wait(lambda: tab.tree.topLevelItem(0).text(0) == "성공")
+    assert not tab.timer.isActive() and tab.tree.currentItem().data(0, Qt.ItemDataRole.UserRole).id == 2
+    assert tab.rerun_btn.isEnabled() and not tab.rerun_failed_btn.isEnabled()
+    # 끝난 실행은 그대로면 자세한 내용을 다시 읽지 않는다
+    wait(lambda: state["details"].count(2) == 2)
+    tab._fetch()
+    wait(lambda: tab.state_label.text() == "2개")
+    QThreadPool.globalInstance().waitForDone()
+    QApplication.processEvents()
+    assert state["details"].count(2) == 2
+    tab.tree.setCurrentItem(tab.tree.topLevelItem(1))
+    wait(lambda: tab.detail.toPlainText() == "실행 1 의 작업")
+    assert tab.rerun_failed_btn.isEnabled()
+    tab.rerun(failed_only=True)
+    wait(lambda: state["reruns"] == [(1, True)])
+    # 목록을 읽다 실패하면 창을 띄우지 않고 상태 줄에 알리며, 더는 묻지 않는다
+    def broken(slug):
+        raise GH.GitHubError("HTTP 403: 한도 초과\n자세한 내용")
+    monkeypatch.setattr(GH, "run_list", broken)
+    tab._fetch()
+    wait(lambda: tab.state_label.text() == "읽기 실패: HTTP 403: 한도 초과")
+    assert not tab.timer.isActive()
+
+
 def run_sync(window, world, action="sync"):
     dialog = dialogs.SyncDialog(window, world.home, [])
     dialog.action.setCurrentIndex(dialog.action.findData(action))

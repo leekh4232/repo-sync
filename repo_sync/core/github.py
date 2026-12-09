@@ -1,10 +1,11 @@
-"""GitHub 기능(저장소 만들기, Pages, 릴리스). 이미 로그인된 gh CLI 를 부르며 토큰을 직접 다루지 않는다."""
+"""GitHub 기능(저장소 만들기, Pages, 릴리스, Actions). 이미 로그인된 gh CLI 를 부르며 토큰을 직접 다루지 않는다."""
 from __future__ import annotations
 
 import json
 import re
 import shutil
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .git import NET_TIMEOUT, create_tag, git_run, push_tag
@@ -220,3 +221,104 @@ def release_create(repo: Path | str, slug: str, tag: str, title: str = "", notes
     if not r.ok:
         raise GitHubError(f"태그 {tag} 는 원격에 올렸지만 릴리스를 만들지 못했습니다: {r.message}")
     return release_url(slug, tag)
+
+
+# ---------------------------------------------------------------- Actions
+
+_RUN_STATE = {"success": "성공", "failure": "실패", "cancelled": "취소됨", "skipped": "건너뜀",
+              "timed_out": "시간 초과", "startup_failure": "시작 실패", "action_required": "승인 대기",
+              "neutral": "중립"}
+LOG_TAIL = 300  # 실패 로그는 끝의 이만큼만 보여 준다
+
+
+def _state(status: str, conclusion: str) -> str:
+    if status == "completed":
+        return _RUN_STATE.get(conclusion, conclusion or "끝남")
+    return "진행 중" if status == "in_progress" else "대기 중"
+
+
+def _when(text: str) -> datetime | None:
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+@dataclass
+class Run:
+    id: int
+    workflow: str
+    title: str
+    branch: str
+    event: str
+    status: str  # queued / in_progress / completed …
+    conclusion: str  # success / failure / cancelled …, 끝나기 전에는 빈 글
+    created: str  # 2026-12-09T01:02:03Z
+    updated: str
+    url: str
+
+    @property
+    def done(self) -> bool:
+        return self.status == "completed"
+
+    @property
+    def state(self) -> str:
+        return _state(self.status, self.conclusion)
+
+    @property
+    def started(self) -> str:
+        """이 컴퓨터의 시각으로 바꾼 시작 시각."""
+        t = _when(self.created)
+        return f"{t.astimezone():%m-%d %H:%M}" if t else ""
+
+    def duration(self, now: datetime | None = None) -> str:
+        """걸린 시간. 아직 돌고 있으면 지금까지 흐른 시간."""
+        start = _when(self.created)
+        end = _when(self.updated) if self.done else (now or datetime.now(timezone.utc))
+        if not start or not end:
+            return ""
+        seconds = max(int((end - start).total_seconds()), 0)
+        return f"{seconds // 60}분 {seconds % 60}초" if seconds >= 60 else f"{seconds}초"
+
+
+def run_list(slug: str, limit: int = 30) -> list[Run]:
+    """GitHub Actions 실행 목록, 최근 것이 먼저."""
+    r = _gh(["run", "list", "--repo", slug, "--limit", str(limit), "--json",
+             "databaseId,workflowName,displayTitle,headBranch,event,status,conclusion,createdAt,updatedAt,url"])
+    if not r.ok:
+        raise GitHubError(r.message)
+    return [Run(d["databaseId"], d.get("workflowName") or "", d.get("displayTitle") or "", d.get("headBranch") or "",
+                d.get("event") or "", d.get("status") or "", d.get("conclusion") or "", d.get("createdAt") or "",
+                d.get("updatedAt") or "", d.get("url") or "")
+            for d in json.loads(r.text)]
+
+
+def run_detail(slug: str, run_id: int) -> str:
+    """실행 하나의 작업별 결과. 실패한 작업은 실패한 단계와 그 로그의 끝부분까지 붙인다."""
+    r = _gh(["run", "view", str(run_id), "--repo", slug, "--json", "jobs"])
+    if not r.ok:
+        raise GitHubError(r.message)
+    lines, failed = [], False
+    for job in json.loads(r.text).get("jobs") or []:
+        conclusion = job.get("conclusion") or ""
+        mark = {"success": "✔", "failure": "✘"}.get(conclusion, "·")
+        lines.append(f"{mark} {job.get('name', '')} — {_state(job.get('status') or '', conclusion)}")
+        for step in job.get("steps") or []:
+            if step.get("conclusion") == "failure":
+                failed = True
+                lines.append(f"    ✘ 실패한 단계: {step.get('name', '')}")
+    if not lines:
+        lines.append("아직 시작한 작업이 없습니다.")
+    if failed:
+        log = _gh(["run", "view", str(run_id), "--repo", slug, "--log-failed"])
+        if log.ok and log.text.strip():
+            tail = log.text.rstrip().splitlines()[-LOG_TAIL:]
+            lines += ["", f"── 실패한 단계의 로그 (끝 {len(tail)}줄) ──", *tail]
+    return "\n".join(lines)
+
+
+def run_rerun(slug: str, run_id: int, failed_only: bool = False) -> None:
+    """끝난 실행을 다시 돌린다. failed_only 면 실패한 작업만."""
+    r = _gh(["run", "rerun", str(run_id), "--repo", slug] + (["--failed"] if failed_only else []))
+    if not r.ok:
+        raise GitHubError(r.message)
