@@ -42,6 +42,18 @@ def window(app, world, monkeypatch):
     w.close()
 
 
+def test_app_icon_files(app):
+    """창·트레이용 png, 윈도우 실행 파일용 ico, 맥 앱용 icns 가 모두 들어 있다."""
+    import struct
+    from pathlib import Path
+    from repo_sync.ui.common import app_icon
+    assets = Path(dialogs.__file__).resolve().parent.parent / "assets"
+    assert not app_icon().isNull() and app_icon().pixmap(64, 64).width() > 0
+    reserved, kind, count = struct.unpack("<HHH", (assets / "icon.ico").read_bytes()[:6])
+    assert (reserved, kind) == (0, 1) and count >= 5  # 여러 크기가 든 아이콘
+    assert (assets / "icon.icns").read_bytes()[:4] == b"icns"
+
+
 def top(w, i=0):
     return w.explorer.tree.topLevelItem(i)
 

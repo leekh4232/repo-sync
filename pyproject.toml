@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "repo-sync"
-version = "0.2.0"
+version = "0.2.1"
 description = "Windows·Mac 공용 git 저장소 관리 GUI (PySide6)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -18,6 +18,9 @@ repo-sync = "repo_sync.app:main"
 
 [tool.setuptools.packages.find]
 include = ["repo_sync*"]
+
+[tool.setuptools.package-data]
+repo_sync = ["assets/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

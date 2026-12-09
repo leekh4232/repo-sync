@@ -27,7 +27,14 @@ def _first_home() -> Path | None:
 def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("repo-sync")
+    if sys.platform == "win32":
+        # 작업 표시줄이 파이썬이 아니라 이 프로그램의 아이콘으로 묶어 보여 주게 한다
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("io.github.leekh4232.repo-sync")
     from .ui import theme
+    from .ui.common import app_icon
+
+    app.setWindowIcon(app_icon())  # 모든 창과 작업 표시줄·Dock 의 아이콘
 
     theme.apply(app)
     home = settings.get_home()

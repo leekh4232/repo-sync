@@ -10,6 +10,7 @@ version = re.search(r'__version__ = "(.+?)"', Path("repo_sync/__init__.py").read
 
 # Pygments 는 파일 종류별 분석기와 색 구성을 이름으로 찾아 불러오므로, 자동 분석에 잡히지 않는다.
 a = Analysis(["run.py"], pathex=["."], excludes=["tkinter", "pytest"],
+             datas=[("repo_sync/assets/icon.png", "repo_sync/assets")],  # 창·트레이 아이콘
              hiddenimports=collect_submodules("pygments.lexers") + collect_submodules("pygments.styles"))
 pyz = PYZ(a.pure)
 
@@ -21,7 +22,9 @@ if sys.platform == "darwin":
         name="repo-sync.app",
         bundle_identifier="io.github.leekh4232.repo-sync",
         version=version,
+        icon="repo_sync/assets/icon.icns",
         info_plist={"NSHighResolutionCapable": True, "CFBundleDisplayName": "repo-sync"},
     )
 else:
-    exe = EXE(pyz, a.scripts, a.binaries, a.datas, [], name="repo-sync", console=False)
+    exe = EXE(pyz, a.scripts, a.binaries, a.datas, [], name="repo-sync", console=False,
+              icon="repo_sync/assets/icon.ico")

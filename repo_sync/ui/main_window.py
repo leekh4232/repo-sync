@@ -21,7 +21,7 @@ from ..core import ssh as SSH
 from ..core import sync as S
 from ..core import update as U
 from ..core.sync import Outcome
-from .common import button, label, run_async, tray_icon, warn
+from .common import app_icon, button, label, run_async, warn
 from .dialogs import (CloneDialog, ConflictDialog, CreateDialog, JournalDialog, SettingsDialog, SshDialog,
                       SyncDialog, UpdateDialog)
 from .explorer import Explorer
@@ -164,7 +164,7 @@ class MainWindow(QMainWindow):
             menu.addAction("업데이트 확인", lambda: self.check_update(manual=True))
             menu.addSeparator()
             menu.addAction("종료", self.quit)
-            self.tray = QSystemTrayIcon(tray_icon(), self)
+            self.tray = QSystemTrayIcon(app_icon(), self)
             self.tray.setToolTip("repo-sync")
             self.tray.setContextMenu(menu)
             self.tray.activated.connect(self._tray_activated)
