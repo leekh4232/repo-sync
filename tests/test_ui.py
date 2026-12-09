@@ -66,6 +66,22 @@ def test_scan_shows_repo_and_status(window, world):
     assert "변경 있음 1" in window.statusBar().currentMessage()
 
 
+def test_arrows_mark_what_to_push_and_pull(window, world):
+    from repo_sync.ui.common import ARROWS
+    commit(world.mine, "docs/b.txt", "b\n")
+    remote_change(world, "other/c.txt", "c\n")
+    g(world.mine, "fetch", "-q")
+    window.refresh()
+    wait(lambda: top(window).text(1) == "↑1  ↓1")
+
+    def marks(item):
+        return "".join(t for t, _c in item.data(2, ARROWS))
+    assert marks(top(window)) == "↑↓"
+    window.explorer.navigate(world.mine)
+    rows = {top(window, i).text(0): marks(top(window, i)) for i in range(top(window).treeWidget().topLevelItemCount())}
+    assert rows == {"docs": "↑", "a.txt": ""}  # 받을 파일 other/c.txt 는 아직 내려받기 전이라 목록에 없다
+
+
 def test_refresh_button_also_checks_remote(window, world):
     from PySide6.QtWidgets import QPushButton
     texts = [b.text() for b in window.findChildren(QPushButton)]

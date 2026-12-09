@@ -56,6 +56,38 @@ class BadgeDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+ARROWS = Qt.ItemDataRole.UserRole + 2  # [(글자, 색)] — ArrowDelegate 가 칸 오른쪽 끝에 맞춰 그린다
+
+
+class ArrowDelegate(QStyledItemDelegate):
+    """올려야 하는(↑) · 받아야 하는(↓) 표시를 칸 오른쪽 끝에 붙여 그린다."""
+
+    def paint(self, painter, option, index):
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.text = ""
+        style = opt.widget.style() if opt.widget else None
+        if style:
+            style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+        arrows = index.data(ARROWS) or []
+        if not arrows:
+            return
+        font = QFont(opt.font)
+        font.setWeight(QFont.Weight.Bold)
+        metrics = QFontMetrics(font)
+        painter.save()
+        painter.setFont(font)
+        painter.setClipRect(opt.rect)
+        x = opt.rect.right() - 8  # 오른쪽 끝에서부터 왼쪽으로 쌓는다
+        for text, color in reversed(arrows):
+            width = metrics.horizontalAdvance(text)
+            x -= width
+            painter.setPen(color)
+            painter.drawText(QRectF(x, opt.rect.y(), width, opt.rect.height()), Qt.AlignmentFlag.AlignCenter, text)
+            x -= 4
+        painter.restore()
+
+
 def label(text: str = "", name: str = "") -> QLabel:
     """꾸밈 이름(section, muted, chip, title …)을 붙인 글자."""
     w = QLabel(text)

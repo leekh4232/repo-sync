@@ -6,14 +6,14 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileIconProvider, QHBoxLayout, QLabel, QLineEdit, QMenu,
-                               QSizePolicy, QToolButton,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileIconProvider, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+                               QMenu, QSizePolicy, QToolButton,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from ..core import opener
 from ..core.git import RepoStatus, repo_of, skip_reason, status_text
 from ..core.sync import ACTIONS
-from .common import BADGES, BLUE, GRAY, GREEN, ORANGE, RED, BadgeDelegate
+from .common import ARROWS, BADGES, BLUE, GRAY, GREEN, ORANGE, RED, ArrowDelegate, BadgeDelegate
 
 _PATH = Qt.ItemDataRole.UserRole
 _HIDDEN = {".git", ".DS_Store"}
@@ -53,6 +53,11 @@ _FILTERS = [
     ("뒤처짐", lambda st: st.behind > 0),
     ("충돌·진행 중", lambda st: bool(st.conflicted or st.in_progress)),
 ]
+
+
+def _touches(files: frozenset[str], rel: str, prefix: str) -> bool:
+    """files 에 rel 파일이 있거나, rel 폴더 안의 파일이 있는가."""
+    return rel in files or any(f.startswith(prefix) for f in files)
 
 
 class Explorer(QWidget):
@@ -109,10 +114,17 @@ class Explorer(QWidget):
         find.addWidget(self.filter)
 
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["이름", "상태"])
+        self.tree.setHeaderLabels(["이름", "상태", "↑↓"])
         self.tree.setObjectName("flat")
         self.tree.setColumnWidth(0, 250)
+        head = self.tree.header()
+        head.setStretchLastSection(False)
+        head.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        head.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        head.resizeSection(2, 52)
+        head.model().setHeaderData(2, Qt.Orientation.Horizontal, "올릴 것(↑) · 받을 것(↓)", Qt.ItemDataRole.ToolTipRole)
         self.tree.setItemDelegateForColumn(1, BadgeDelegate(self.tree))
+        self.tree.setItemDelegateForColumn(2, ArrowDelegate(self.tree))
         self.tree.setUniformRowHeights(True)
         self.tree.itemExpanded.connect(self._expand)
         self.tree.itemDoubleClicked.connect(self._double_clicked)
@@ -244,7 +256,31 @@ class Explorer(QWidget):
         entries.sort(key=lambda e: (not e.is_dir(), e.name.lower()))
         return [self._make_item(Path(e.path), e.is_dir()) for e in entries]
 
+    def _paint_arrows(self, item: QTreeWidgetItem) -> None:
+        """이 항목(저장소·폴더·파일)을 올려야 하면 ↑, 받아야 하면 ↓. 폴더는 안의 파일 하나라도 해당되면 표시한다."""
+        path = item.data(0, _PATH)
+        repo = repo_of(path, list(self.statuses))
+        arrows = []
+        st = self.statuses.get(repo) if repo else None
+        if st and not st.error:
+            if path == repo:
+                up, down = bool(st.ahead or st.push_files), bool(st.behind)
+            else:
+                rel = path.relative_to(repo).as_posix()
+                prefix = rel + "/"
+                up = _touches(st.push_files, rel, prefix)
+                down = _touches(st.behind_files, rel, prefix)
+            if up:
+                arrows.append(("↑", ORANGE))
+            if down:
+                arrows.append(("↓", BLUE))
+        item.setData(2, ARROWS, arrows)
+        tips = [t for t, on in (("↑ GitHub 에 올려야 함 (커밋하지 않은 변경 또는 올리지 않은 커밋)", ("↑", ORANGE) in arrows),
+                                ("↓ GitHub 에서 받아야 함", ("↓", BLUE) in arrows)) if on]
+        item.setToolTip(2, "\n".join(tips))
+
     def _paint_status(self, item: QTreeWidgetItem) -> None:
+        self._paint_arrows(item)
         st = self.statuses.get(item.data(0, _PATH))
         if st:
             item.setText(1, status_text(st))

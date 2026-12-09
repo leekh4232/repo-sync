@@ -132,6 +132,13 @@ class RepoStatus:
     in_progress: str | None = None  # merge / rebase / cherry-pick / revert
     error: str | None = None
     ssh_command: str | None = None  # 이 저장소에만 지정된 ssh 명령(core.sshCommand)
+    ahead_files: frozenset[str] = frozenset()  # 아직 원격에 없는 커밋이 바꾼 파일
+    behind_files: frozenset[str] = frozenset()  # 원격에만 있는 커밋이 바꾼 파일
+
+    @property
+    def push_files(self) -> frozenset[str]:
+        """원격으로 올려야 할 파일: 커밋하지 않은 변경 + 올리지 않은 커밋의 파일."""
+        return self.ahead_files | {c.path for c in self.staged + self.unstaged} | set(self.conflicted)
 
     @property
     def ssh_key(self) -> str | None:
@@ -227,6 +234,12 @@ def parse_status(repo: Path, text: str) -> RepoStatus:
     return st
 
 
+def _changed_files(repo: Path | str, span: str) -> frozenset[str]:
+    """`a...b`(공통 조상에서 b 까지)에서 바뀐 파일. 읽지 못하면 빈 집합 — 화살표만 빠지고 나머지는 그대로다."""
+    r = git_run(repo, "diff", "--name-only", "--no-renames", "-z", span)
+    return frozenset(t for t in r.text.split("\0") if t) if r.ok else frozenset()
+
+
 def get_status(repo: Path | str) -> RepoStatus:
     repo = Path(repo)
     try:
@@ -234,6 +247,10 @@ def get_status(repo: Path | str) -> RepoStatus:
         st = parse_status(repo, text)
         st.in_progress = in_progress(repo)
         st.ssh_command = repo_ssh_command(repo)
+        if st.ahead:
+            st.ahead_files = _changed_files(repo, f"{st.upstream}...HEAD")
+        if st.behind:
+            st.behind_files = _changed_files(repo, f"HEAD...{st.upstream}")
         return st
     except GitError as e:
         return RepoStatus(path=repo, error=str(e))

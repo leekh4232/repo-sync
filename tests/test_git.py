@@ -47,6 +47,16 @@ def test_status_ahead_behind(world):
     assert G.status_text(st) == "↑1  ↓1"
 
 
+def test_status_push_and_pull_files(world):
+    commit(world.mine, "docs/b.txt", "b\n")
+    write(world.mine, "a.txt", "changed\n")
+    remote_change(world, "docs/c.txt", "c\n")
+    g(world.mine, "fetch", "-q")
+    st = G.get_status(world.mine)
+    assert st.push_files == {"docs/b.txt", "a.txt"}
+    assert st.behind_files == {"docs/c.txt"}
+
+
 def test_status_rename(world):
     g(world.mine, "mv", "a.txt", "b.txt")
     st = G.get_status(world.mine)
