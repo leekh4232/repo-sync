@@ -178,6 +178,32 @@ def test_pages_tab_reads_and_applies(window, world, monkeypatch):
     assert "https://me.github.io/site/" in pages.url_label.text()
 
 
+def test_release_tab_lists_and_creates(window, world, monkeypatch):
+    made = []
+    monkeypatch.setattr(GH, "release_list", lambda slug: [GH.Release(a["tag"], a["title"], a["draft"], False,
+                                                                      not a["draft"], "2026-12-09") for a in made])
+    monkeypatch.setattr(GH, "release_create", lambda repo, slug, **a: made.append(a) or "url")
+    tab = window.panel.releases
+    window.explorer.tree.setCurrentItem(top(window))
+    window.panel.tabs.setCurrentWidget(tab)
+    assert tab.notice.text() == "테스트: gh 없음" and not tab.form.isVisibleTo(tab)
+    g(world.mine, "remote", "set-url", "origin", "git@github.com:me/site.git")
+    g(world.mine, "tag", "v1.2.3")
+    window.panel.set_gh_state((True, ""))
+    wait(lambda: tab.state_label.text() == "아직 릴리스가 없습니다")
+    assert tab.tag.text() == "v1.2.4" and tab.generate.isChecked()  # 다음 버전을 미리 채워 둔다
+    tab.title.setText("새 버전")
+    tab.draft.setChecked(True)
+    tab.add_files(["/tmp/a.zip", "/tmp/a.zip"])
+    tab.create()
+    wait(lambda: tab.state_label.text() == "1개")
+    assert made == [dict(tag="v1.2.4", title="새 버전", notes="", generate_notes=True, prerelease=False,
+                         draft=True, files=["/tmp/a.zip"])]
+    item = tab.tree.topLevelItem(0)
+    assert [item.text(i) for i in range(4)] == ["v1.2.4", "새 버전", "초안", "2026-12-09"]
+    assert tab.title.text() == "" and tab.files.count() == 0  # 만든 뒤에는 입력을 비운다
+
+
 def run_sync(window, world, action="sync"):
     dialog = dialogs.SyncDialog(window, world.home, [])
     dialog.action.setCurrentIndex(dialog.action.findData(action))

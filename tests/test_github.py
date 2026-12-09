@@ -18,7 +18,7 @@ class FakeGh:
         self.fail = None
         monkeypatch.setattr(GH, "_gh", self)
 
-    def __call__(self, args, cwd=None, input=None):
+    def __call__(self, args, cwd=None, input=None, timeout=None):
         self.calls.append((args, cwd, json.loads(input) if input else None))
         if self.fail:
             return Result(1, b"", self.fail)
@@ -36,6 +36,12 @@ class FakeGh:
             if method == "DELETE":
                 self.pages = None
                 return Result(0, b"", "")
+        if args[:2] == ["release", "list"]:
+            return Result(0, json.dumps([
+                {"tagName": "v0.2.0", "name": "둘째", "isDraft": False, "isPrerelease": False, "isLatest": True,
+                 "publishedAt": "2026-12-09T01:02:03Z"},
+                {"tagName": "v0.3.0-rc1", "name": "", "isDraft": True, "isPrerelease": True, "isLatest": False,
+                 "publishedAt": None}]).encode(), "")
         if args[:2] == ["repo", "create"]:
             return Result(0, b"https://github.com/me/" + args[2].encode() + b"\n", "")
         return Result(0, b"", "")
@@ -196,3 +202,35 @@ def test_list_repos(monkeypatch):
     assert (r.name, r.url, r.description, r.private) == ("me/a", "git@github.com:me/a.git", "", True)
     protocol["value"] = b"https\n"
     assert GH.list_repos()[0].url == "https://github.com/me/a.git"
+
+
+def test_release_list_and_suggest_tag(monkeypatch):
+    FakeGh(monkeypatch)
+    found = GH.release_list("me/site")
+    assert [(r.tag, r.name, r.state, r.published) for r in found] == [
+        ("v0.2.0", "둘째", "최신", "2026-12-09"), ("v0.3.0-rc1", "", "초안", "")]
+    assert GH.release_url("me/site", "v0.2.0") == "https://github.com/me/site/releases/tag/v0.2.0"
+    assert GH.suggest_tag(["nightly", "v0.2.9", "v0.1.0"]) == "v0.2.10"
+    assert GH.suggest_tag(["1.4.0"]) == "1.4.1" and GH.suggest_tag([]) == "v0.1.0"
+
+
+def test_release_create_tags_head_pushes_and_calls_gh(world, monkeypatch, tmp_path):
+    gh = FakeGh(monkeypatch)
+    asset = tmp_path / "app.zip"
+    asset.write_bytes(b"zip")
+    url = GH.release_create(world.mine, "me/site", " v1.0.0 ", notes="첫 릴리스", prerelease=True, files=[str(asset)])
+    assert url == "https://github.com/me/site/releases/tag/v1.0.0"
+    assert g(world.remote, "rev-parse", "v1.0.0") == g(world.mine, "rev-parse", "HEAD")  # 태그가 원격에 올라감
+    assert gh.calls[-1][0] == ["release", "create", "v1.0.0", "--repo", "me/site", "--verify-tag", "--title", "v1.0.0",
+                               "--notes", "첫 릴리스", "--generate-notes", "--prerelease", str(asset)]
+    # 이미 있는 태그는 그대로 쓰고, 옵션을 끄면 인자에서 빠진다
+    GH.release_create(world.mine, "me/site", "v1.0.0", title="제목", generate_notes=False, draft=True)
+    assert gh.calls[-1][0][5:] == ["--verify-tag", "--title", "제목", "--notes", "", "--draft"]
+    with pytest.raises(GH.GitHubError, match="태그 이름"):
+        GH.release_create(world.mine, "me/site", "  ")
+    with pytest.raises(GH.GitHubError, match="첨부할 파일이 없습니다"):
+        GH.release_create(world.mine, "me/site", "v2.0.0", files=[str(tmp_path / "없음.zip")])
+    assert "v2.0.0" not in g(world.mine, "tag")  # 미리 걸러서 태그도 만들지 않는다
+    gh.fail = "HTTP 422"
+    with pytest.raises(GH.GitHubError, match="올렸지만 릴리스를 만들지 못했습니다"):
+        GH.release_create(world.mine, "me/site", "v3.0.0")

@@ -1,12 +1,13 @@
-"""오른쪽 패널: 고른 저장소의 변경·히스토리·브랜치·Pages·파일 보기."""
+"""오른쪽 패널: 고른 저장소의 변경·히스토리·브랜치·Pages·릴리스·파일 보기."""
 from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFont
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel,
-                               QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QSplitter,
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QFont
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog,
+                               QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit,
+                               QPushButton, QSplitter,
                                QStackedWidget, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
                                QWidget)
 
@@ -730,6 +731,184 @@ class PagesTab(QWidget):
         run_async(job, lambda info: self._show(slug, info), lambda msg: self._failed(slug, msg))
 
 
+class ReleaseTab(QWidget):
+    """GitHub 릴리스: 지금까지 낸 릴리스를 보고, 태그를 올려 새 릴리스를 만든다."""
+
+    def __init__(self):
+        super().__init__()
+        self.repo: Path | None = None
+        self.slug: str | None = None
+        self.status: G.RepoStatus | None = None
+        self._filled: Path | None = None  # 입력 칸을 채워 둔 저장소
+        self.gh_state: tuple[bool, str] | None = None  # None 이면 아직 확인 중
+        self.notice = label(name="notice")
+        self.notice.setWordWrap(True)
+        self.state_label = label(name="muted")
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["태그", "제목", "상태", "게시일"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setColumnWidth(0, 140)
+        self.tree.setColumnWidth(1, 300)
+        self.tree.itemDoubleClicked.connect(lambda *_: self.open_selected())
+        self.tag = QLineEdit()
+        self.tag.setPlaceholderText("예: v1.0.0")
+        self.title = QLineEdit()
+        self.title.setPlaceholderText("비우면 태그 이름을 씁니다")
+        self.notes = QPlainTextEdit()
+        self.notes.setPlaceholderText("릴리스 설명 (비워도 됩니다)")
+        self.notes.setMaximumHeight(110)
+        self.generate = QCheckBox("변경 내용을 자동으로 채우기 (지난 릴리스 뒤의 변경 목록)")
+        self.generate.setChecked(True)
+        self.prerelease = QCheckBox("사전 릴리스")
+        self.draft = QCheckBox("초안으로 만들기 (공개하지 않음)")
+        self.files = QListWidget()
+        self.files.setMaximumHeight(70)
+        self.create_btn = button("릴리스 만들기", self._ask_create, "primary")
+
+        top = QHBoxLayout()
+        top.addWidget(label("지금까지 낸 릴리스", "section"))
+        top.addWidget(self.state_label, 1)
+        top.addWidget(button("브라우저에서 열기", self.open_selected))
+        top.addWidget(button("다시 읽기", self._fetch))
+        form = QFormLayout()
+        form.addRow("태그", self.tag)
+        form.addRow("제목", self.title)
+        form.addRow("설명", self.notes)
+        checks = QHBoxLayout()
+        for w in (self.generate, self.prerelease, self.draft):
+            checks.addWidget(w)
+        checks.addStretch()
+        form.addRow("", checks)
+        attach = QHBoxLayout()
+        attach.addWidget(self.files, 1)
+        side = QVBoxLayout()
+        side.addWidget(button("파일 추가…", self._add_files))
+        side.addWidget(button("빼기", self._remove_files))
+        side.addStretch()
+        attach.addLayout(side)
+        form.addRow("첨부 파일", attach)
+        bottom = QHBoxLayout()
+        hint = label("태그가 없으면 지금 커밋에 붙여 원격에 올린 뒤 릴리스를 만듭니다.", "muted")
+        bottom.addWidget(hint, 1)
+        bottom.addWidget(self.create_btn)
+        self.form = QWidget()
+        fl = QVBoxLayout(self.form)
+        fl.setContentsMargins(0, 0, 0, 0)
+        fl.addLayout(top)
+        fl.addWidget(self.tree, 1)
+        fl.addWidget(label("새 릴리스", "section"))
+        fl.addLayout(form)
+        fl.addLayout(bottom)
+        lay = QVBoxLayout(self)
+        lay.addWidget(self.notice)
+        lay.addWidget(self.form, 1)
+
+    def load(self, repo: Path, st: G.RepoStatus) -> None:
+        self.repo, self.status = repo, st
+        self.slug = GH.repo_slug(repo)
+        problem = ""
+        if self.gh_state is None:
+            problem = "gh CLI 상태를 확인하는 중입니다…"
+        elif not self.gh_state[0]:
+            problem = self.gh_state[1]
+        elif not self.slug:
+            problem = "이 저장소의 origin 이 GitHub 저장소가 아니어서 릴리스를 만들 수 없습니다."
+        self.notice.setText(problem)
+        self.notice.setVisible(bool(problem))
+        self.form.setVisible(not problem)
+        if problem:
+            return
+        if repo != self._filled:  # 다른 저장소로 옮겼을 때만 입력을 비운다
+            self._filled = repo
+            for w in (self.title, self.notes, self.files):
+                w.clear()
+            try:
+                self.tag.setText(GH.suggest_tag(G.tags(repo)))
+            except G.GitError:
+                self.tag.clear()
+        self._fetch()
+
+    def _busy(self, text: str) -> None:
+        self.state_label.setText(text)
+        self.form.setEnabled(False)
+
+    def _fetch(self) -> None:
+        slug = self.slug
+        self._busy("읽는 중…")
+        run_async(lambda: GH.release_list(slug), lambda found: self._show(slug, found),
+                  lambda msg: self._failed(slug, msg))
+
+    def _show(self, slug: str, found: list[GH.Release]) -> None:
+        if slug != self.slug:
+            return  # 그사이 다른 저장소를 고름
+        self.form.setEnabled(True)
+        self.state_label.setText(f"{len(found)}개" if found else "아직 릴리스가 없습니다")
+        self.tree.clear()
+        for r in found:
+            item = QTreeWidgetItem([r.tag, r.name, r.state, r.published])
+            item.setData(0, _DATA, r.tag)
+            self.tree.addTopLevelItem(item)
+
+    def _failed(self, slug: str, message: str) -> None:
+        if slug != self.slug:
+            return
+        self.form.setEnabled(True)
+        self.state_label.setText("실패")
+        warn(self, "GitHub 릴리스", message)
+
+    def open_selected(self) -> None:
+        item = self.tree.currentItem()
+        url = GH.release_url(self.slug, item.data(0, _DATA)) if item else f"https://github.com/{self.slug}/releases"
+        QDesktopServices.openUrl(QUrl(url))
+
+    def _add_files(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(self, "릴리스에 첨부할 파일", str(self.repo))
+        self.add_files(paths)
+
+    def add_files(self, paths: list[str]) -> None:
+        have = [self.files.item(i).text() for i in range(self.files.count())]
+        self.files.addItems(list(dict.fromkeys(p for p in paths if p not in have)))
+
+    def _remove_files(self) -> None:
+        for item in self.files.selectedItems():
+            self.files.takeItem(self.files.row(item))
+
+    def _ask_create(self) -> None:
+        tag = self.tag.text().strip()
+        if not tag:
+            warn(self, "릴리스 만들기", "태그 이름을 입력하세요.")
+            return
+        text = f"{self.slug} 에 릴리스 {tag} 를 만듭니다. 태그가 원격에 올라가고 릴리스가 " + (
+            "초안으로 저장됩니다." if self.draft.isChecked() else "바로 공개됩니다.")
+        if self.status and self.status.dirty:
+            text += "\n\n커밋하지 않은 변경은 릴리스에 들어가지 않습니다."
+        if self.status and self.status.ahead:
+            text += f"\n\n아직 push 하지 않은 커밋 {self.status.ahead}개가 있습니다. 먼저 Push 하는 것이 좋습니다."
+        if QMessageBox.question(self, "릴리스 만들기", text) == QMessageBox.StandardButton.Yes:
+            self.create()
+
+    def create(self) -> None:
+        repo, slug = self.repo, self.slug
+        args = dict(tag=self.tag.text(), title=self.title.text(), notes=self.notes.toPlainText(),
+                    generate_notes=self.generate.isChecked(), prerelease=self.prerelease.isChecked(),
+                    draft=self.draft.isChecked(),
+                    files=[self.files.item(i).text() for i in range(self.files.count())])
+        self._busy("릴리스를 만드는 중…")
+        run_async(lambda: GH.release_create(repo, slug, **args), lambda _url: self._created(slug),
+                  lambda msg: self._failed(slug, msg))
+
+    def _created(self, slug: str) -> None:
+        if slug != self.slug:
+            return
+        for w in (self.title, self.notes, self.files):
+            w.clear()
+        try:
+            self.tag.setText(GH.suggest_tag(G.tags(self.repo)))
+        except G.GitError:
+            pass
+        self._fetch()
+
+
 class FileVersionWindow(QDialog):
     """어느 한 시점의 파일 내용을 소스 색을 입혀 보여 주는 창."""
 
@@ -972,10 +1151,11 @@ class RepoPanel(QWidget):
         self.history = HistoryTab()
         self.branches = BranchTab()
         self.pages = PagesTab()
+        self.releases = ReleaseTab()
         self.file = FileTab()
         self.tabs = QTabWidget()
         for tab, text in ((self.changes, "변경 사항"), (self.history, "히스토리"),
-                           (self.branches, "브랜치"), (self.pages, "GitHub Pages"),
+                           (self.branches, "브랜치"), (self.pages, "GitHub Pages"), (self.releases, "릴리스"),
                            (self.file, "파일 히스토리")):
             self.tabs.addTab(tab, text)
         self.tabs.currentChanged.connect(lambda _i: self._load_tab())
@@ -1002,8 +1182,8 @@ class RepoPanel(QWidget):
         lay.addWidget(self.stack)
 
     def set_gh_state(self, state: tuple[bool, str]) -> None:
-        self.pages.gh_state = state
-        if self.repo and self.tabs.currentWidget() is self.pages:
+        self.pages.gh_state = self.releases.gh_state = state
+        if self.repo and self.tabs.currentWidget() in (self.pages, self.releases):
             self._load_tab()
 
     def set_repo(self, repo: Path | None) -> None:
