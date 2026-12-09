@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "repo-sync"
-version = "0.3.0"
+version = "0.3.1"
 description = "Windows·Mac 공용 git 저장소 관리 GUI (PySide6)"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["PySide6-Essentials>=6.6", "Pygments>=2.15"]
+dependencies = ["PySide6-Essentials>=6.6", "Pygments>=2.15", "truststore>=0.9"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pyinstaller>=6.6"]

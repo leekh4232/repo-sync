@@ -59,8 +59,10 @@ def test_schedule_rules():
 def test_sync_all_syncs_every_repo_and_marks_auto(world):
     remote_change(world, "r.txt", "r\n")
     write(world.mine, "local.txt", "l\n")
-    results = S.sync_all(world.home)
+    events = []
+    results = S.sync_all(world.home, events.append)
     assert [r.outcome for r in results] == [S.Outcome.SUCCESS] and (world.mine / "r.txt").exists()
+    assert events == [(0, 1, world.mine), (1, 1, None)]  # 저장소를 시작할 때마다, 그리고 다 끝났을 때
     assert g(world.remote, "log", "-1", "--format=%s", "main").startswith("auto commit")
     assert [(e.action, e.auto) for e in journal.load()] == [("동기화 (pull → 커밋 → push)", True)]
 

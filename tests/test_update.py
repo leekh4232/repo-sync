@@ -41,6 +41,20 @@ def getter(data):
 # ------------------------------------------------------------ 버전
 
 
+def test_https_uses_os_trust_store(monkeypatch):
+    """묶은 프로그램에는 파이썬의 인증서 묶음이 없다. 그것 없이도 OS 저장소로 서버를 확인해야 한다."""
+    import truststore
+    seen = {}
+
+    def fake_urlopen(req, timeout, context):
+        seen.update(timeout=timeout, context=context)
+        return io.BytesIO(b"{}")
+
+    monkeypatch.setattr(U.urllib.request, "urlopen", fake_urlopen)
+    assert U._http_get(U.API_URL) == b"{}"
+    assert isinstance(seen["context"], truststore.SSLContext) and seen["timeout"] == 15
+
+
 @pytest.mark.parametrize("text, expected", [
     ("v0.1.0", (0, 1, 0)), ("1.20.3", (1, 20, 3)), (" v2.0.0 ", (2, 0, 0)),
     ("v1.2", None), ("v1.2.3-beta", None), ("nightly", None), ("", None),

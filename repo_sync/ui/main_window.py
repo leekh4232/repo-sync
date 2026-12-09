@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QInputDialog, QLineEdit, QMainWindow,
-                               QMenu, QMessageBox, QProgressDialog, QSizePolicy, QSplitter, QSystemTrayIcon,
+                               QMenu, QMessageBox, QProgressBar, QProgressDialog, QSizePolicy, QSplitter, QSystemTrayIcon,
                                QVBoxLayout, QWidget)
 
 from .. import __version__
@@ -86,6 +86,13 @@ class MainWindow(QMainWindow):
         self.explorer.actionRequested.connect(self.run_repo_action)
         self.explorer.sshKeyRequested.connect(self.choose_repo_ssh_key)
 
+        # 동기화하는 동안에만 보이는 진행 막대
+        self.progress = QProgressBar()
+        self.progress.setFixedWidth(200)
+        self.progress.setTextVisible(False)
+        self.progress.hide()
+        self._repo_actions = 0
+        self.statusBar().addPermanentWidget(self.progress)
         check = button(f"v{__version__} · 업데이트 확인", lambda: self.check_update(manual=True))
         check.setFlat(True)
         check.setToolTip("새 버전이 나왔는지 지금 확인")
@@ -256,12 +263,32 @@ class MainWindow(QMainWindow):
             return
         self._auto_syncing = True
         self.statusBar().showMessage("정기작업을 하는 중…")
+        self._show_progress()
         home = self.home
-        run_async(lambda: S.sync_all(home), self._scheduled_sync_done,
-                  lambda msg: self._scheduled_sync_done([], msg))
+        run_async(lambda progress: S.sync_all(home, progress), self._scheduled_sync_done,
+                  lambda msg: self._scheduled_sync_done([], msg), self._scheduled_sync_progress)
+
+    def _show_progress(self, done: int = 0, total: int = 0) -> None:
+        """상태 표시줄에 진행 막대를 보인다. total 이 0 이면 얼마나 남았는지 모르는 작업이다."""
+        self.progress.setRange(0, total)
+        self.progress.setValue(done)
+        self.progress.show()
+
+    def _end_progress(self) -> None:
+        if self._auto_syncing or self._repo_actions:
+            self.progress.setRange(0, 0)  # 다른 작업이 아직 돌고 있다
+        else:
+            self.progress.hide()
+
+    def _scheduled_sync_progress(self, event) -> None:
+        done, total, repo = event
+        self._show_progress(done, max(total, 1))
+        if repo is not None:
+            self.statusBar().showMessage(f"정기작업을 하는 중… {done + 1}/{total} · {repo.name}")
 
     def _scheduled_sync_done(self, results: list[S.SyncResult], error: str = "") -> None:
         self._auto_syncing = False
+        self._end_progress()
         self.refresh()
         counts = {o: sum(r.outcome is o for r in results) for o in Outcome}
         summary = " · ".join(f"{o.value} {counts[o]}" for o in Outcome)
@@ -400,11 +427,16 @@ class MainWindow(QMainWindow):
 
         job = push if action == "push" else (lambda: S.run_action(repo, action, message))
         self.statusBar().showMessage(f"{repo.name}: {name} 하는 중…")
+        self._repo_actions += 1
+        if not self._auto_syncing:
+            self._show_progress()
         run_async(job, lambda r: self._repo_action_done(action, message, r),
                   lambda msg: self._repo_action_done(action, message, S.SyncResult(repo, Outcome.FAILED, msg)))
 
     def _repo_action_done(self, action: str, message: str, result: S.SyncResult) -> None:
         repo = result.path
+        self._repo_actions -= 1
+        self._end_progress()
         self.explorer.update_status(G.get_status(repo))
         if self.panel.repo == repo:
             self.panel.reload()

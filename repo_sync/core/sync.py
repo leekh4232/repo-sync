@@ -355,11 +355,22 @@ def run_action(repo: Path | str, action: str, message: str, auto: bool = False) 
     return result
 
 
-def sync_all(home: Path | str) -> list[SyncResult]:
-    """홈 폴더의 모든 저장소를 동기화한다(정기작업). 커밋 메시지는 기본값을 쓴다."""
+def sync_all(home: Path | str, progress=None) -> list[SyncResult]:
+    """홈 폴더의 모든 저장소를 동기화한다(정기작업). 커밋 메시지는 기본값을 쓴다.
+
+    progress((끝낸 수, 전체 수, 이제 할 저장소)) 로 진행 상황을 알린다. 다 끝나면 저장소 자리는 None.
+    """
     from .git import find_repos
     message = default_commit_message()
-    return [run_action(repo, "sync", message, auto=True) for repo in find_repos(home)]
+    repos = find_repos(home)
+    results = []
+    for repo in repos:
+        if progress:
+            progress((len(results), len(repos), repo))
+        results.append(run_action(repo, "sync", message, auto=True))
+    if progress:
+        progress((len(repos), len(repos), None))
+    return results
 
 
 def fetch_repo(repo: Path | str) -> None:

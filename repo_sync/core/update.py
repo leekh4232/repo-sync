@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,8 @@ import urllib.request
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import truststore
 
 from . import settings
 
@@ -91,10 +94,19 @@ def parse_release(data: dict) -> Release | None:
                    str(data.get("html_url") or PAGE_URL), tuple(assets))
 
 
+def _urlopen(req, timeout: float):
+    """OS 의 인증서 저장소로 서버를 확인하며 연다.
+
+    PyInstaller 로 묶은 프로그램에는 파이썬이 기본으로 찾는 인증서 묶음이 없어,
+    그대로 열면 CERTIFICATE_VERIFY_FAILED 로 실패한다.
+    """
+    return urllib.request.urlopen(req, timeout=timeout, context=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+
+
 def _http_get(url: str) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": "repo-sync",
                                                "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(req, timeout=15) as r:
+    with _urlopen(req, timeout=15) as r:
         return r.read()
 
 
@@ -175,7 +187,7 @@ def verify(path: Path, asset: Asset) -> None:
                 raise UpdateError("받은 파일이 Windows 실행 파일이 아닙니다.")
 
 
-def download(asset: Asset, folder: Path, progress=None, cancelled=None, opener=urllib.request.urlopen) -> Path:
+def download(asset: Asset, folder: Path, progress=None, cancelled=None, opener=_urlopen) -> Path:
     """첨부 파일을 folder 에 받고 확인까지 마친 경로를 돌려준다.
 
     progress(받은 바이트, 전체 바이트) 로 진행 상황을 알리고, cancelled() 가 참이면 멈춘다.

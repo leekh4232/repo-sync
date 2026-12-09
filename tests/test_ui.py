@@ -372,8 +372,11 @@ def test_right_click_action_on_single_repo(window, world, monkeypatch):
     monkeypatch.setattr(main_window, "warn", lambda *a: None)
     remote_change(world, "r.txt", "r\n")
     write(world.mine, "local.txt", "l\n")
+    assert window.progress.isHidden()
     window.run_repo_action(world.mine, "commit", "우클릭 커밋")
+    assert not window.progress.isHidden()  # 작업하는 동안 상태 표시줄에 진행 막대가 보인다
     wait(lambda: "성공" in window.statusBar().currentMessage())
+    assert window.progress.isHidden()
     assert g(world.mine, "log", "-1", "--format=%s") == "우클릭 커밋" and top(window).text(1) == "↑1"
     window.run_repo_action(world.mine, "sync", "우클릭 동기화")
     wait(lambda: "pull → push" in window.statusBar().currentMessage())
@@ -635,8 +638,9 @@ def test_settings_dialog_and_scheduled_sync(window, world, monkeypatch):
     window.automation_tick(start + timedelta(minutes=29))
     assert not window._auto_syncing
     window.automation_tick(start + timedelta(minutes=30))
-    assert window._auto_syncing
+    assert window._auto_syncing and not window.progress.isHidden()
     wait(lambda: "정기작업 끝" in window.statusBar().currentMessage())
+    assert window.progress.isHidden() and window.progress.maximum() == 1  # 저장소 수만큼 채우고 내린다
     assert (world.mine / "r.txt").exists() and g(world.remote, "log", "-1", "--format=%s", "main").startswith("auto commit")
     assert journal.load()[0].auto and not window._auto_syncing
     wait(lambda: top(window).text(1) == "최신")
