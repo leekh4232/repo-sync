@@ -259,6 +259,7 @@ pyinstaller --noconfirm repo-sync.spec
 - 경로에 대괄호(`[`, `]`)가 들어 있는 폴더에서 빌드하면 실행할 때 `No module named '_pyi_rth_utils'` 오류가 납니다. 대괄호가 없는 경로로 복사해 빌드하세요.
 - GitHub Actions 의 `build` 워크플로가 두 OS 에서 테스트와 빌드를 돌립니다. Actions 화면에서 수동으로 실행할 수 있습니다.
 - `v` 로 시작하는 태그를 push 하면 빌드 결과가 릴리스에 첨부됩니다.
+- 자동 업데이트는 릴리스의 태그(`vX.Y.Z`)를 `repo_sync/__init__.py` 의 `__version__` 과 비교하고, 첨부 파일을 `repo-sync-macos-arm64.zip`, `repo-sync-windows-x64.exe` 라는 이름으로 찾습니다. 릴리스를 낼 때는 `__version__` 과 `pyproject.toml` 의 버전을 태그와 같게 올리고, 첨부 파일 이름은 바꾸지 않습니다.
 
 ```sh
 git tag v0.1.0

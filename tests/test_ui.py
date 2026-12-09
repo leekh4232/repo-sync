@@ -629,6 +629,7 @@ def test_update_dialog_downloads_then_starts_install(window, tmp_path, monkeypat
     started = []
     monkeypatch.setattr(U, "install_target", lambda: tmp_path / "repo-sync.app")
     monkeypatch.setattr(U, "pick_asset", lambda release: release.assets[0])
+    monkeypatch.setattr(U, "work_dir", lambda: tmp_path)
 
     def download(asset, folder, progress, cancelled):
         progress((5, 10))
@@ -648,6 +649,7 @@ def test_update_dialog_download_failure_keeps_dialog_usable(window, tmp_path, mo
     shown = []
     monkeypatch.setattr(U, "install_target", lambda: tmp_path / "repo-sync.app")
     monkeypatch.setattr(U, "pick_asset", lambda release: release.assets[0])
+    monkeypatch.setattr(U, "work_dir", lambda: tmp_path)
 
     def download(asset, folder, progress, cancelled):
         raise U.UpdateError("받은 파일의 크기가 다릅니다")
