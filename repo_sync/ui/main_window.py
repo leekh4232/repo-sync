@@ -19,10 +19,11 @@ from ..core import schedule
 from ..core import settings
 from ..core import ssh as SSH
 from ..core import sync as S
+from ..core import update as U
 from ..core.sync import Outcome
 from .common import button, label, run_async, tray_icon, warn
 from .dialogs import (CloneDialog, ConflictDialog, CreateDialog, JournalDialog, SettingsDialog, SshDialog,
-                      SyncDialog)
+                      SyncDialog, UpdateDialog)
 from .explorer import Explorer
 from .repo_panel import RepoPanel
 
@@ -32,6 +33,8 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.home = home
         self.gh_state: tuple[bool, str] | None = None
+        self.version = __version__
+        self._update_checking = False
         self._scan_id = 0
         self.setWindowTitle(f"repo-sync {__version__}")
         self.resize(1360, 840)
@@ -45,7 +48,8 @@ class MainWindow(QMainWindow):
         head.addWidget(self.home_label, 1)
         for text, tip, slot, kind in (
             ("작업 기록", "일괄 작업·저장소별 작업·정기작업의 결과 다시 보기", self.open_journal, ""),
-            ("환경설정", "자동 시작·트레이, 자동 새로 고침, 정기작업, 충돌 자동 처리 설정", self.open_settings, ""),
+            ("환경설정", "자동 시작·트레이, 자동 새로 고침, 정기작업, 충돌 자동 처리, 업데이트 설정",
+             self.open_settings, ""),
             ("SSH 키", "SSH 키(인증서)를 만들거나 사용할 키를 지정", self.open_ssh, ""),
             ("홈 폴더 변경", "관리할 홈 폴더를 바꿈", self.choose_home, ""),
             ("새로 고침", "홈 폴더를 다시 훑고, 모든 저장소를 fetch 해 원격과의 앞섬·뒤처짐도 새로 계산",
@@ -81,6 +85,11 @@ class MainWindow(QMainWindow):
         self.panel.conflictRequested.connect(self.open_conflict)
         self.explorer.actionRequested.connect(self.run_repo_action)
         self.explorer.sshKeyRequested.connect(self.choose_repo_ssh_key)
+
+        check = button(f"v{__version__} · 업데이트 확인", lambda: self.check_update(manual=True))
+        check.setFlat(True)
+        check.setToolTip("새 버전이 나왔는지 지금 확인")
+        self.statusBar().addPermanentWidget(check)
 
         self._apply_home()
         run_async(GH.availability, self._gh_checked)
@@ -152,6 +161,7 @@ class MainWindow(QMainWindow):
             menu = QMenu(self)
             menu.addAction("창 열기", self.show_window)
             menu.addAction("지금 정기작업 실행", self.run_scheduled_sync)
+            menu.addAction("업데이트 확인", lambda: self.check_update(manual=True))
             menu.addSeparator()
             menu.addAction("종료", self.quit)
             self.tray = QSystemTrayIcon(tray_icon(), self)
@@ -278,6 +288,44 @@ class MainWindow(QMainWindow):
             self.automation = schedule.load()
             self._sync_checked = self._last_remote = datetime.now()
             self._apply_tray()
+
+    # ------------------------------------------------------------ 업데이트
+
+    def check_update(self, manual: bool = True) -> None:
+        """새 버전이 나왔는지 백그라운드에서 확인한다.
+
+        시작할 때의 자동 확인(manual=False)은 새 버전이 있을 때만 창을 띄우고, 그 밖에는 조용히 넘어간다.
+        """
+        if self._update_checking:
+            return
+        self._update_checking = True
+        version = self.version
+        run_async(lambda: U.find_update(version, manual),
+                  lambda release: self._update_checked(release, manual),
+                  lambda message: self._update_checked(None, manual, message))
+
+    def _update_checked(self, release, manual: bool, error: str = "") -> None:
+        self._update_checking = False
+        parent = QApplication.activeModalWidget() or (self if self.isVisible() else None)
+        if release is None:
+            if manual and error:
+                QMessageBox.warning(parent, "업데이트 확인", f"새 버전을 확인하지 못했습니다.\n{error}")
+            elif manual:
+                QMessageBox.information(parent, "업데이트 확인", f"지금 쓰는 {self.version} 이 가장 새 버전입니다.")
+            return
+        d = UpdateDialog(parent, release, self.version)
+        d.exec()
+        if d.restart:
+            # 보조 스크립트가 이 프로그램이 끝나기를 기다리므로, 종료할 때의 정기작업은 건너뛰고 바로 끝낸다
+            self._quitting = True
+            QApplication.quit()
+
+    def show_update_error(self) -> None:
+        """지난 업데이트가 실패해 원래 버전으로 다시 열린 경우 그 이유를 알린다."""
+        error = U.take_error()
+        if error:
+            QMessageBox.warning(self if self.isVisible() else None, "업데이트 실패",
+                                f"업데이트하지 못해 원래 버전({self.version})으로 다시 열었습니다.\n\n{error}")
 
     def _show_summary(self) -> None:
         sts = list(self.explorer.statuses.values())

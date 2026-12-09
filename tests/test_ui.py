@@ -604,3 +604,104 @@ def test_clone_dialog(window, world, monkeypatch):
     # gh 가 없어도 주소를 직접 넣어 받을 수 있다
     d3 = dialogs.CloneDialog(window, world.home, (False, "gh 없음."))
     assert not d3.repos.isEnabled() and d3.clone_btn.isEnabled()
+
+
+# ------------------------------------------------------------ 업데이트
+
+
+def _release(version="9.9.9"):
+    from repo_sync.core import update as U
+    base = f"https://github.com/leekh4232/repo-sync/releases/download/v{version}/"
+    return U.Release(version, "## 바뀐 점\n- 자동 업데이트", "https://github.com/leekh4232/repo-sync/releases/latest",
+                     tuple(U.Asset(n, base + n, 10) for n in U.ASSET_NAMES.values()))
+
+
+def test_update_dialog_from_source_only_links_to_release_page(window):
+    from repo_sync.core import update as U
+    d = dialogs.UpdateDialog(window, _release(), "0.1.0")
+    assert not d.installable and d.go.text() == "릴리스 페이지 열기" and "소스로 실행" in d.note.text()
+    d.skip_button.click()
+    assert U.skipped() == "9.9.9" and not d.restart
+
+
+def test_update_dialog_downloads_then_starts_install(window, tmp_path, monkeypatch):
+    from repo_sync.core import update as U
+    started = []
+    monkeypatch.setattr(U, "install_target", lambda: tmp_path / "repo-sync.app")
+    monkeypatch.setattr(U, "pick_asset", lambda release: release.assets[0])
+
+    def download(asset, folder, progress, cancelled):
+        progress((5, 10))
+        return folder / asset.name
+
+    monkeypatch.setattr(U, "download", download)
+    monkeypatch.setattr(U, "start_install", lambda target, path: started.append((target, path.name)))
+    d = dialogs.UpdateDialog(window, _release(), "0.1.0")
+    assert d.installable and d.go.text() == "지금 업데이트"
+    d.go.click()
+    wait(lambda: d.restart)
+    assert started == [(tmp_path / "repo-sync.app", U.ASSET_NAMES["darwin"])] and d.bar.value() == 50
+
+
+def test_update_dialog_download_failure_keeps_dialog_usable(window, tmp_path, monkeypatch):
+    from repo_sync.core import update as U
+    shown = []
+    monkeypatch.setattr(U, "install_target", lambda: tmp_path / "repo-sync.app")
+    monkeypatch.setattr(U, "pick_asset", lambda release: release.assets[0])
+
+    def download(asset, folder, progress, cancelled):
+        raise U.UpdateError("받은 파일의 크기가 다릅니다")
+
+    monkeypatch.setattr(U, "download", download)
+    monkeypatch.setattr(dialogs, "warn", lambda parent, title, text: shown.append(text))
+    d = dialogs.UpdateDialog(window, _release(), "0.1.0")
+    d.go.click()
+    wait(lambda: shown)
+    assert "크기" in shown[0] and not d.restart and d.go.isEnabled() and d.later.text() == "나중에"
+
+
+def test_check_update_is_quiet_on_start_and_tells_on_manual(window, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    from repo_sync.core import update as U
+    from repo_sync.ui import main_window
+    said, opened = [], []
+    monkeypatch.setattr(QMessageBox, "information", lambda parent, title, text: said.append(text))
+    monkeypatch.setattr(QMessageBox, "warning", lambda parent, title, text: said.append(text))
+
+    class FakeDialog:
+        restart = False
+
+        def __init__(self, parent, release, current):
+            opened.append(release.version)
+
+        def exec(self):
+            return 0
+
+    monkeypatch.setattr(main_window, "UpdateDialog", FakeDialog)
+
+    def run(result, manual):
+        def find(current, manual_):
+            if isinstance(result, Exception):
+                raise result
+            return result
+        monkeypatch.setattr(U, "find_update", find)
+        window.check_update(manual=manual)
+        wait(lambda: not window._update_checking)
+
+    run(None, manual=False)
+    run(U.UpdateError("GitHub 에 연결하지 못했습니다."), manual=False)
+    assert said == [] and opened == []  # 시작할 때는 새 버전이 없거나 오류가 나도 조용하다
+    run(None, manual=True)
+    run(U.UpdateError("GitHub 에 연결하지 못했습니다."), manual=True)
+    assert "가장 새 버전" in said[0] and "연결하지 못했습니다" in said[1]
+    run(_release(), manual=False)
+    assert opened == ["9.9.9"]
+
+
+def test_settings_dialog_saves_update_check(window):
+    from repo_sync.core import schedule
+    assert schedule.load().update_check is True
+    d = dialogs.SettingsDialog(window)
+    d.update_check.setChecked(False)
+    d._save()
+    assert schedule.load().update_check is False

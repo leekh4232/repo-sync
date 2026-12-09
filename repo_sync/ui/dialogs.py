@@ -1,16 +1,17 @@
 """대화 상자: 일괄 동기화, 충돌 해결, 새 저장소."""
 from __future__ import annotations
 
+import shutil
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTime
-from PySide6.QtGui import QBrush
+from PySide6.QtCore import Qt, QTime, QUrl
+from PySide6.QtGui import QBrush, QDesktopServices
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QProgressBar,
-                               QPushButton, QRadioButton, QSpinBox, QSplitter, QTimeEdit, QTreeWidget,
-                               QTreeWidgetItem, QVBoxLayout, QWidget)
+                               QPushButton, QRadioButton, QSpinBox, QSplitter, QTextBrowser, QTimeEdit,
+                               QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from ..core import autostart
 from ..core import create as C
@@ -20,6 +21,7 @@ from ..core import journal
 from ..core import schedule
 from ..core import ssh as SSH
 from ..core import sync as S
+from ..core import update as U
 from ..core.sync import Outcome
 from .common import (BADGES, BLUE, GRAY, GREEN, ORANGE, RED, BadgeDelegate, TextView, button, label,
                      run_async, warn)
@@ -801,7 +803,7 @@ class JournalDialog(QDialog):
 
 
 class SettingsDialog(QDialog):
-    """환경설정: 자동 시작·트레이, 자동 새로 고침, 정기작업, 충돌 자동 처리."""
+    """환경설정: 자동 시작·트레이, 자동 새로 고침, 정기작업, 충돌 자동 처리, 업데이트."""
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -828,6 +830,8 @@ class SettingsDialog(QDialog):
         self.on_quit.setChecked(a.sync_on_quit)
         self.conflict = self._combo(schedule.CONFLICT_LEVELS, a.conflict_auto)
         self.prefer = self._combo(schedule.CONFLICT_SIDES, a.conflict_prefer)
+        self.update_check = QCheckBox("시작할 때 업데이트 확인")
+        self.update_check.setChecked(a.update_check)
         self.remote.toggled.connect(lambda *_: self._sync_enabled())
         for w in (self.mode, self.conflict):
             w.currentIndexChanged.connect(lambda *_: self._sync_enabled())
@@ -861,6 +865,14 @@ class SettingsDialog(QDialog):
                              "양쪽 것이 모두 들어갑니다. 2단계부터는 겹친 부분을 「우선할 쪽」 것으로 정하므로 "
                              "반대쪽 변경이 결과에서 빠집니다(커밋 기록에는 남습니다). "
                              "수준 밖의 충돌은 지금처럼 멈추고 직접 고르게 합니다."))
+        update = QGroupBox("업데이트")
+        ul = QFormLayout(update)
+        check = QHBoxLayout()
+        check.addWidget(self.update_check, 1)
+        check.addWidget(button("지금 확인", lambda: parent.check_update(manual=True)))
+        ul.addRow(check)
+        ul.addRow(self._note(f"지금 버전은 {parent.version} 입니다. 새 버전이 나오면 창으로 알리고, "
+                             "「지금 업데이트」를 누르면 받아서 바꾼 뒤 다시 엽니다."))
         row = QHBoxLayout()
         row.addStretch()
         row.addWidget(button("취소", self.reject))
@@ -868,7 +880,7 @@ class SettingsDialog(QDialog):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(12)
-        for box in (general, refresh, sync, conflict):
+        for box in (general, refresh, sync, conflict, update):
             lay.addWidget(box)
         lay.addLayout(row)
         self._sync_enabled()
@@ -912,7 +924,8 @@ class SettingsDialog(QDialog):
             sync_on_quit=self.on_quit.isChecked(),
             tray=self.tray.isChecked(),
             conflict_auto=self.conflict.currentData(),
-            conflict_prefer=self.prefer.currentData())
+            conflict_prefer=self.prefer.currentData(),
+            update_check=self.update_check.isChecked())
 
     def _save(self) -> None:
         if self.autostart.isChecked() != self._autostart:
@@ -923,3 +936,124 @@ class SettingsDialog(QDialog):
                 return
         schedule.save(self.value())
         self.accept()
+
+
+class UpdateDialog(QDialog):
+    """새 버전 알림. 「지금 업데이트」를 누르면 받아서 확인하고, 바꿔 끼울 보조 스크립트를 띄운다.
+
+    끝난 뒤 restart 가 참이면 부른 쪽이 프로그램을 끝내야 한다(보조 스크립트가 그것을 기다린다).
+    """
+
+    def __init__(self, parent, release: U.Release, current: str):
+        super().__init__(parent)
+        self.setWindowTitle("업데이트")
+        self.setMinimumSize(560, 460)
+        self.release = release
+        self.target = U.install_target()
+        self.asset = U.pick_asset(release)
+        self.restart = False
+        self._work: Path | None = None
+        self._cancel = threading.Event()
+
+        notes = QTextBrowser()
+        notes.setOpenExternalLinks(True)
+        notes.setMarkdown(release.notes or "릴리스 노트가 없습니다.")
+        self.note = label(self._how(), "muted")
+        self.note.setWordWrap(True)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.setVisible(False)
+        self.skip_button = button("이 버전 건너뛰기", self._skip)
+        self.later = button("나중에", self.reject)
+        if self.installable:
+            self.go = button("지금 업데이트", self._start, "primary")
+        else:
+            self.go = button("릴리스 페이지 열기", self._open_page, "primary")
+        row = QHBoxLayout()
+        row.addWidget(self.skip_button)
+        row.addStretch()
+        row.addWidget(self.later)
+        row.addWidget(self.go)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+        lay.addWidget(label(f"repo-sync {release.version} 이 나왔습니다", "title"))
+        lay.addWidget(label(f"지금 버전 {current}   →   새 버전 {release.version}", "muted"))
+        lay.addWidget(label("릴리스 노트", "section"))
+        lay.addWidget(notes, 1)
+        lay.addWidget(self.note)
+        lay.addWidget(self.bar)
+        lay.addLayout(row)
+
+    @property
+    def installable(self) -> bool:
+        return self.target is not None and self.asset is not None
+
+    def _how(self) -> str:
+        if self.installable:
+            return "「지금 업데이트」를 누르면 새 버전을 받은 뒤, 프로그램을 닫고 바꿔서 다시 엽니다."
+        if not U.is_frozen():
+            return ("소스로 실행 중이어서 자동으로 바꾸지 않습니다. "
+                    "릴리스 페이지에서 받거나 저장소를 pull 해서 올리세요.")
+        if self.asset is None:
+            return "이 릴리스에는 이 컴퓨터에 맞는 파일이 없습니다. 릴리스 페이지에서 확인하세요."
+        return ("프로그램이 있는 위치에 쓸 수 없어 자동으로 바꾸지 못합니다. 릴리스 페이지에서 직접 받으세요. "
+                "(macOS 는 앱을 응용 프로그램 폴더로 옮긴 뒤 다시 열면 자동으로 바꿀 수 있습니다.)")
+
+    def _open_page(self) -> None:
+        QDesktopServices.openUrl(QUrl(self.release.page))
+        self.accept()
+
+    def _skip(self) -> None:
+        U.skip(self.release.version)
+        self.reject()
+
+    def _busy(self, on: bool) -> None:
+        self.bar.setVisible(on)
+        self.go.setEnabled(not on)
+        self.skip_button.setEnabled(not on)
+        self.later.setText("취소" if on else "나중에")
+
+    def _start(self) -> None:
+        self._cancel.clear()
+        self._busy(True)
+        self.bar.setRange(0, 0)
+        self.note.setText("새 버전을 받는 중…")
+        self._work = work = U.work_dir()
+        asset, cancelled = self.asset, self._cancel.is_set
+        run_async(lambda progress: U.download(asset, work, progress, cancelled),
+                  self._downloaded, self._failed, self._progress)
+
+    def _progress(self, state) -> None:
+        done, total = state
+        if total:
+            self.bar.setRange(0, 100)
+            self.bar.setValue(int(done * 100 / total))
+        self.note.setText(f"새 버전을 받는 중…  {done / 1e6:.1f} MB" + (f" / {total / 1e6:.1f} MB" if total else ""))
+
+    def _downloaded(self, path: Path) -> None:
+        if self._cancel.is_set():
+            return self._clean()
+        try:
+            U.start_install(self.target, path)
+        except OSError as e:
+            return self._failed(f"업데이트를 시작하지 못했습니다.\n{e}")
+        self.restart = True
+        self.accept()
+
+    def _failed(self, message: str) -> None:
+        self._clean()
+        if self._cancel.is_set():
+            return  # 스스로 취소한 것은 알리지 않는다
+        self._busy(False)
+        self.note.setText(self._how())
+        warn(self, "업데이트", message)
+
+    def _clean(self) -> None:
+        if self._work is not None:
+            shutil.rmtree(self._work, ignore_errors=True)
+            self._work = None
+
+    def reject(self) -> None:
+        self._cancel.set()  # 받는 중이면 멈춘다
+        super().reject()

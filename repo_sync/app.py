@@ -4,6 +4,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from .core import settings
@@ -45,6 +46,10 @@ def main() -> int:
     # 컴퓨터를 켤 때 자동으로 시작한 경우에는 트레이에만 둔다
     if not (autostart.TRAY_FLAG in sys.argv and window.tray is not None):
         window.show()
+    # 창이 뜬 뒤에 지난 업데이트의 실패를 알리고, 새 버전을 백그라운드에서 확인한다
+    QTimer.singleShot(0, window.show_update_error)
+    if window.automation.update_check:
+        QTimer.singleShot(2000, lambda: window.check_update(manual=False))
     if window.automation.sync_on_start:
         window.run_scheduled_sync()
     return app.exec()

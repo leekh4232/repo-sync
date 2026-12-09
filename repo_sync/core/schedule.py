@@ -29,6 +29,7 @@ class Automation:
     tray: bool = True  # 트레이 아이콘을 두고, 창을 닫아도 계속 실행한다
     conflict_auto: str = "off"
     conflict_prefer: str = "ours"  # 2·3단계에서 겹친 부분을 어느 쪽 것으로 정할지
+    update_check: bool = True  # 프로그램을 시작할 때 새 버전이 나왔는지 확인한다
 
 
 def load() -> Automation:
