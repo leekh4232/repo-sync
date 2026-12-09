@@ -8,8 +8,8 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QInputDialog, QLineEdit, QMainWindow,
-                               QMenu, QMessageBox, QProgressBar, QProgressDialog, QSizePolicy, QSplitter, QSystemTrayIcon,
-                               QVBoxLayout, QWidget)
+                               QMenu, QMessageBox, QProgressBar, QProgressDialog, QSizePolicy, QSplitter,
+                               QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget)
 
 from .. import __version__
 from ..core import git as G
@@ -22,7 +22,7 @@ from ..core import sync as S
 from ..core import update as U
 from ..core.sync import Outcome
 from .common import app_icon, button, label, run_async, warn
-from .dialogs import (CloneDialog, ConflictDialog, CreateDialog, JournalDialog, SettingsDialog, SshDialog,
+from .dialogs import (CloneDialog, ConflictDialog, CreateDialog, JournalDialog, SettingsPanel, SshDialog,
                       SyncDialog, UpdateDialog)
 from .explorer import Explorer
 from .repo_panel import RepoPanel
@@ -75,7 +75,11 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(16, 14, 16, 4)
         lay.setSpacing(12)
         lay.addLayout(head)
-        lay.addWidget(split, 1)
+        # 평소에는 저장소 화면을, 「환경설정」을 누르면 그 자리에 설정 화면을 보인다
+        self.stack = QStackedWidget()
+        self.stack.addWidget(split)
+        self.settings_panel: SettingsPanel | None = None
+        lay.addWidget(self.stack, 1)
         self.setCentralWidget(central)
 
         self.explorer.repoChanged.connect(self.panel.set_repo)
@@ -311,7 +315,18 @@ class MainWindow(QMainWindow):
         JournalDialog(self, self.home).exec()
 
     def open_settings(self) -> None:
-        if SettingsDialog(self).exec():
+        """주 창 안에 환경설정 화면을 보인다. 저장하거나 취소하면 저장소 화면으로 돌아간다."""
+        if self.settings_panel is None:
+            self.settings_panel = SettingsPanel(self)
+            self.settings_panel.closed.connect(self._settings_closed)
+            self.stack.addWidget(self.settings_panel)
+        self.stack.setCurrentWidget(self.settings_panel)
+
+    def _settings_closed(self, saved: bool) -> None:
+        panel, self.settings_panel = self.settings_panel, None
+        self.stack.removeWidget(panel)  # 남은 저장소 화면이 다시 보인다
+        panel.deleteLater()
+        if saved:
             self.automation = schedule.load()
             self._sync_checked = self._last_remote = datetime.now()
             self._apply_tray()
